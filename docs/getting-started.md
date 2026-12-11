@@ -63,7 +63,10 @@ tri_exp = np.stack(
     ],
     axis=0,
 )
-tri_full = rng.poisson(tri_exp).astype(float)
+nb_p = 15.0 / (15.0 + np.maximum(tri_exp, 1e-12))
+tri_full = np.where(
+    tri_exp > 0.0, rng.negative_binomial(15.0, nb_p), 0
+).astype(float)
 tri_day28 = tri_full[:, :, :n_days].copy()
 for lag in range(delay.size):
     for t in range(n_days):
@@ -102,7 +105,7 @@ fit_naive = cr.smc(
 
 ### Fit a model accounting for right truncation
 
-Passing `tri_day28` with `obs_type="triangle"` lets `smc2` evaluate likelihoods strictly on reported entries while estimating $\theta = (\sigma_{\text{global}}, \sigma_{\text{local}}, \phi, \text{dispersion})$, adapting inner particle counts up to `max_particles` when acceptance falls below `min_accept_rate`, and drawing nowcasts.
+Passing `tri_day28` with `obs_type="triangle"` lets `smc2` evaluate a Negative Binomial likelihood strictly on reported entries by default (`dispersion = 0.0` selects Poisson), while estimating $\theta = (\sigma_{\text{global}}, \sigma_{\text{local}}, \phi, \text{dispersion})$, adapting inner particle counts up to `max_particles` when acceptance falls below `min_accept_rate`, and drawing nowcasts.
 
 ```python
 fit_tri = cr.smc2(
@@ -115,8 +118,8 @@ fit_tri = cr.smc2(
     min_accept_rate=0.2,
     n_param_particles=24,
     n_rejuvenate=2,
-    prior_lower=[0.01, 0.01, 0.90, 0.0],
-    prior_upper=[0.08, 0.16, 1.00, 0.0],
+    prior_lower=[0.01, 0.01, 0.90, 2.0],
+    prior_upper=[0.08, 0.16, 1.00, 50.0],
     mixing=mix,
     r0=[1.45, 1.25],
     history=seed_hist,

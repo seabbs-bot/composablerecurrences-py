@@ -60,8 +60,8 @@ def make_getting_started_compare() -> None:
         min_accept_rate=0.2,
         n_param_particles=24,
         n_rejuvenate=2,
-        prior_lower=[0.01, 0.01, 0.90, 0.0],
-        prior_upper=[0.08, 0.16, 1.00, 0.0],
+        prior_lower=[0.01, 0.01, 0.90, 2.0],
+        prior_upper=[0.08, 0.16, 1.00, 50.0],
         mixing=sim["mix"],
         r0=[1.45, 1.25],
         history=sim["hist"],
@@ -241,7 +241,10 @@ def _simulate_rt_scenario(
         ],
         axis=0,
     )
-    tri_full = rng.poisson(tri_exp).astype(np.float64)
+    nb_p = 15.0 / (15.0 + np.maximum(tri_exp, 1e-12))
+    tri_full = np.where(
+        tri_exp > 0.0, rng.negative_binomial(15.0, nb_p), 0
+    ).astype(np.float64)
     return {
         "days": days,
         "gi": gi,
@@ -275,8 +278,8 @@ def make_triangles_and_smc_preview() -> None:
         n_particles=120,
         n_param_particles=28,
         n_rejuvenate=2,
-        prior_lower=[0.01, 0.01, 0.90, 0.0],
-        prior_upper=[0.10, 0.14, 1.00, 0.0],
+        prior_lower=[0.01, 0.01, 0.90, 2.0],
+        prior_upper=[0.10, 0.14, 1.00, 50.0],
         mixing=sim["mix"],
         r0=[1.45, 1.25],
         history=sim["hist"],
@@ -422,8 +425,8 @@ def make_realtime_gif() -> None:
             n_particles=120,
             n_param_particles=24,
             n_rejuvenate=1,
-            prior_lower=[0.01, 0.01, 0.90, 0.0],
-            prior_upper=[0.10, 0.14, 1.00, 0.0],
+            prior_lower=[0.01, 0.01, 0.90, 2.0],
+            prior_upper=[0.10, 0.14, 1.00, 50.0],
             mixing=sim["mix"],
             r0=[1.45, 1.25],
             history=sim["hist"],
@@ -451,7 +454,7 @@ def make_realtime_gif() -> None:
         partial_h = np.nansum(tri_h, axis=1)
 
         fig, (ax_top, ax_bot) = plt.subplots(
-            2, 1, figsize=(7.0, 5.2), dpi=130, sharex=True
+            2, 1, figsize=(7.0, 5.2), dpi=180, sharex=True
         )
         for st_idx, lbl in enumerate(["Stratum 1", "Stratum 2"]):
             ax_top.fill_between(
