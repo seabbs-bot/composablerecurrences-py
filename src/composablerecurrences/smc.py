@@ -700,7 +700,7 @@ def smc(
     phi
         AR(1) persistence parameter in ``[0, 1]`` around ``log(r0)``.
     dispersion
-        Negative-binomial dispersion (``10.0`` by default; ``0.0`` selects
+        Negative Binomial dispersion (``10.0`` by default; ``0.0`` selects
         Poisson likelihood).
     mixing
         Coupling preset (``"homogeneous"``, ``"assortative"``, ``"isolated"``)

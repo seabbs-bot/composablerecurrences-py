@@ -105,7 +105,8 @@ fit_naive = cr.smc(
 
 ### Fit a model accounting for right truncation
 
-Passing `tri_day28` with `obs_type="triangle"` lets `smc2` evaluate a Negative Binomial likelihood strictly on reported entries by default (`dispersion = 0.0` selects Poisson), while estimating $\theta = (\sigma_{\text{global}}, \sigma_{\text{local}}, \phi, \text{dispersion})$, adapting inner particle counts up to `max_particles` when acceptance falls below `min_accept_rate`, and drawing nowcasts.
+Passing `tri_day28` with `obs_type="triangle"` lets `smc2` evaluate a Negative Binomial likelihood strictly on reported entries by default (`dispersion = 0.0` selects Poisson).
+It simultaneously estimates $\theta = (\sigma_{\text{global}}, \sigma_{\text{local}}, \phi, \text{dispersion})$, adapts inner particle counts up to `max_particles` when acceptance falls below `min_accept_rate`, and draws completed nowcasts.
 
 ```python
 fit_tri = cr.smc2(
