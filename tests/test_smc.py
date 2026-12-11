@@ -245,3 +245,42 @@ def test_smc_with_population_imports_and_negbin() -> None:
     assert upd.nowcast_draws is not None
     assert upd.nowcast_draws.shape == (2, 5, 10)
     assert np.all(np.isfinite(upd.ess))
+
+
+def test_smc_and_smc2_default_to_negbin_and_accept_poisson() -> None:
+    sim = _simulate_two_strata(seed=105, n_days=16)
+    fit_nb = cr.smc(
+        sim["cases"][0],
+        gi=sim["gi"],
+        delay=sim["delay"],
+        n_particles=64,
+        r0=1.3,
+        seed=5,
+    )
+    assert fit_nb.spec.dispersion == 10.0
+
+    fit_pois = cr.smc(
+        sim["cases"][0],
+        gi=sim["gi"],
+        delay=sim["delay"],
+        n_particles=64,
+        dispersion=0.0,
+        r0=1.3,
+        seed=5,
+    )
+    assert fit_pois.spec.dispersion == 0.0
+
+    fit2_nb = cr.smc2(
+        sim["cases"][0],
+        gi=sim["gi"],
+        delay=sim["delay"],
+        n_particles=40,
+        max_particles=40,
+        n_param_particles=12,
+        n_rejuvenate=1,
+        r0=1.3,
+        seed=6,
+    )
+    assert np.all(fit2_nb.theta_draws[3, :] >= 2.0)
+    assert np.all(fit2_nb.theta_draws[3, :] <= 50.0)
+    assert fit2_nb.spec.dispersion > 0.0

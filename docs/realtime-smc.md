@@ -1,6 +1,7 @@
 # Real-time SMC2 and online updates
 
 When innovation scales or observation overdispersion are unknown, `smc2` pairs an outer particle filter over $\theta = (\sigma_{\text{global}}, \sigma_{\text{local}}, \phi, \text{dispersion})$ with particle marginal Metropolis-Hastings rejuvenation sweeps.
+By default `smc` uses a Negative Binomial likelihood (`dispersion = 10.0`), and `smc2` estimates dispersion on `[2.0, 50.0]` (`0.0` selects Poisson).
 Following Chopin, Jacob, and Papaspiliopoulos (2013), if PMMH acceptance falls below `min_accept_rate` (default `0.2`), the filter doubles the inner particle count up to `max_particles` (default `4 * n_particles`) using an exchange importance reweighting step.
 
 ![Real-time SMC2 evolution across incoming case horizons](assets/realtime-smc2.gif)
@@ -16,8 +17,8 @@ fit2 = cr.smc2(
     n_particles=120,
     n_param_particles=28,
     n_rejuvenate=2,
-    prior_lower=[0.01, 0.01, 0.90, 0.0],
-    prior_upper=[0.10, 0.14, 1.00, 0.0],
+    prior_lower=[0.01, 0.01, 0.90, 2.0],
+    prior_upper=[0.10, 0.14, 1.00, 50.0],
     mixing=mix,
     r0=[1.45, 1.25],
     history=hist,
