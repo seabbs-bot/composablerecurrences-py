@@ -57,4 +57,6 @@
 
   <text x="200" y="335" font-family="system-ui, -apple-system, sans-serif" font-size="24" font-weight="600" fill="#71809a" text-anchor="middle">composable</text>
   <text x="200" y="360" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="400" fill="#8090a6" text-anchor="middle">recurrences</text>
+  <rect x="179" y="370" width="42" height="22" rx="11" fill="#3776AB"/>
+  <text x="200" y="386" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">Py</text>
 </svg>

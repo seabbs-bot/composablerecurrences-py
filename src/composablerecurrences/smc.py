@@ -663,7 +663,7 @@ def smc(
     sigma_global: float = 0.05,
     sigma_local: float = 0.05,
     phi: float = 0.98,
-    dispersion: float = 0.0,
+    dispersion: float = 10.0,
     mixing: str | ArrayLike = "homogeneous",
     population: ArrayLike | None = None,
     r0: ArrayLike = 1.0,
@@ -700,7 +700,8 @@ def smc(
     phi
         AR(1) persistence parameter in ``[0, 1]`` around ``log(r0)``.
     dispersion
-        Negative-binomial dispersion (``0.0`` selects Poisson likelihood).
+        Negative-binomial dispersion (``10.0`` by default; ``0.0`` selects
+        Poisson likelihood).
     mixing
         Coupling preset (``"homogeneous"``, ``"assortative"``, ``"isolated"``)
         or explicit ``(S, S)`` coupling matrix.
@@ -844,8 +845,8 @@ def smc2(
     min_accept_rate: float = 0.2,
     n_param_particles: int = 48,
     n_rejuvenate: int = 2,
-    prior_lower: ArrayLike = (0.01, 0.0, 0.90, 0.0),
-    prior_upper: ArrayLike = (0.15, 0.15, 1.00, 0.30),
+    prior_lower: ArrayLike = (0.01, 0.0, 0.90, 2.0),
+    prior_upper: ArrayLike = (0.15, 0.15, 1.00, 50.0),
     proposal_sd: ArrayLike | None = None,
     mixing: str | ArrayLike = "homogeneous",
     population: ArrayLike | None = None,
@@ -863,9 +864,11 @@ def smc2(
     Runs sequential Monte Carlo squared in compiled C99 over outer
     hyperparameter particles ``theta = (sigma_global, sigma_local, phi,
     dispersion)`` with inner particle-filter marginal likelihoods and PMMH
-    rejuvenation sweeps. When rejuvenation acceptance drops below
-    ``min_accept_rate``, the inner particle ensemble doubles up to
-    ``max_particles`` using an exchange importance reweighting step.
+    rejuvenation sweeps. Defaults estimate a Negative Binomial dispersion in
+    ``[2.0, 50.0]`` (set both fourth bounds to ``0.0`` for Poisson). When
+    rejuvenation acceptance drops below ``min_accept_rate``, the inner particle
+    ensemble doubles up to ``max_particles`` using an exchange importance
+    reweighting step.
     """
     p_max = (
         4 * int(n_particles) if max_particles is None else int(max_particles)
