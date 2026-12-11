@@ -28,6 +28,187 @@ def _style_ax(ax: plt.Axes) -> None:
     ax.set_axisbelow(True)
 
 
+def make_three_towns() -> None:
+    gi = np.array([0.05, 0.20, 0.30, 0.25, 0.12, 0.08])
+    delay = np.array([0.00, 0.10, 0.25, 0.30, 0.20, 0.10, 0.05])
+    pop = np.array([60_000.0, 25_000.0, 10_000.0])
+    dist = np.array(
+        [
+            [0.0, 20.0, 45.0],
+            [20.0, 0.0, 30.0],
+            [45.0, 30.0, 0.0],
+        ]
+    )
+    grav = np.where(
+        dist > 0.0, pop[None, :] / np.where(dist > 0.0, dist**2, 1.0), 0.0
+    )
+    coupling = 0.998 * np.eye(3) + 0.002 * grav / grav.sum(
+        axis=1, keepdims=True
+    )
+
+    days = np.arange(1, 76)
+    seed = np.array(
+        [
+            [10.0] * 6,
+            [0.0] * 6,
+            [0.0] * 6,
+        ]
+    )
+    rt = np.tile(1.8 - np.clip((days - 50.0) / 6.0, 0.0, 1.0), (3, 1))
+
+    sim = cr.recurrence_depletion(
+        gi, rt, population=pop, history=seed, coupling=coupling
+    )
+    reports = cr.convolve(sim["values"], delay, gain=0.4, history=seed)
+
+    towns = ["Town A", "Town B", "Town C"]
+    fig, axes = plt.subplots(1, 3, figsize=(9.0, 3.2), dpi=160, sharex=True)
+    for idx, ax in enumerate(axes):
+        ax.plot(
+            days,
+            sim["values"][idx],
+            color=PALETTE[0],
+            lw=2.0,
+            label="Infections",
+        )
+        ax.plot(
+            days,
+            reports[idx],
+            color=PALETTE[1],
+            ls="--",
+            lw=2.0,
+            label="Reports",
+        )
+        ax.axvline(50, color="#9AA5B1", ls=":", lw=1.1)
+        ax.axvline(56, color="#9AA5B1", ls=":", lw=1.1)
+        ax.set_title(towns[idx])
+        if idx == 1:
+            ax.set_xlabel("Day")
+        if idx == 0:
+            ax.set_ylabel("Daily count")
+        _style_ax(ax)
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        ncol=2,
+        frameon=False,
+        bbox_to_anchor=(0.5, 1.01),
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+    fig.savefig(ASSETS / "three-towns.png")
+    plt.close(fig)
+
+    rng = np.random.default_rng(42)
+    exp_full = cr.contributions(
+        sim["values"][:, :40],
+        delay,
+        gain=0.4,
+        history=seed,
+        stop=46,
+        indexing="primary",
+    )
+    nb_p = 15.0 / (15.0 + np.maximum(exp_full, 1e-12))
+    obs_full = np.where(
+        exp_full > 0.0, rng.negative_binomial(15.0, nb_p), 0
+    ).astype(np.float64)
+    obs_tri = cr.table_contributions(obs_full, stop=40)
+
+    fit = cr.smc(
+        obs_tri,
+        gi=gi,
+        delay=delay,
+        obs_type="triangle",
+        n_particles=300,
+        mixing=coupling,
+        population=pop,
+        ascertainment=0.4,
+        sigma_local=0.08,
+        r0=[1.8, 1.8, 1.8],
+        history=seed,
+        nowcast_draws=80,
+        seed=42,
+    )
+    summ = fit.summary()
+    days_40 = np.arange(1, 41)
+    rt_a = summ["rt"][:, 0, :]
+    nc_a = summ["nowcast"][:, 0, :]
+    expected_a = exp_full[0].sum(axis=0)
+    truncated_a = np.nansum(obs_tri[0], axis=0)
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(9.0, 3.6), dpi=160)
+    ax_l.fill_between(
+        days_40,
+        rt_a[0],
+        rt_a[4],
+        color=PALETTE[0],
+        alpha=0.20,
+    )
+    ax_l.plot(
+        days_40,
+        rt_a[2],
+        color=PALETTE[0],
+        lw=2.0,
+        label="Posterior (90% CrI)",
+    )
+    ax_l.plot(
+        days_40,
+        rt[0, :40],
+        color=PALETTE[1],
+        ls="--",
+        lw=1.9,
+        label="True R_t",
+    )
+    ax_l.set_title("Town A: filtered R_t")
+    ax_l.set_xlabel("Day")
+    ax_l.set_ylabel("R_t")
+    ax_l.legend(frameon=False, loc="upper left", fontsize=8.5)
+    _style_ax(ax_l)
+
+    ax_r.fill_between(
+        days_40,
+        nc_a[0],
+        nc_a[4],
+        color=PALETTE[0],
+        alpha=0.20,
+    )
+    ax_r.plot(
+        days_40,
+        nc_a[2],
+        color=PALETTE[0],
+        lw=2.0,
+        label="Nowcast (90% CrI)",
+    )
+    ax_r.plot(
+        days_40,
+        expected_a,
+        color=PALETTE[2],
+        lw=1.9,
+        label="Expected",
+    )
+    ax_r.plot(
+        days_40,
+        truncated_a,
+        "o",
+        color=PALETTE[1],
+        mfc="none",
+        ms=4.2,
+        mew=1.1,
+        label="Truncated",
+    )
+    ax_r.set_title("Town A: day-40 nowcast")
+    ax_r.set_xlabel("Onset day")
+    ax_r.set_ylabel("Cases by onset")
+    ax_r.legend(frameon=False, loc="upper left", fontsize=8.5)
+    _style_ax(ax_r)
+
+    fig.tight_layout()
+    fig.savefig(ASSETS / "smc-preview.png")
+    plt.close(fig)
+
+
 def make_getting_started_compare() -> None:
     sim = _simulate_rt_scenario(n_days=28, seed=2026)
     days = sim["days"]
@@ -267,7 +448,7 @@ def _truncate_triangle(tri_full: np.ndarray, horizon: int) -> np.ndarray:
     return sub
 
 
-def make_triangles_and_smc_preview() -> None:
+def make_reporting_triangles() -> None:
     sim = _simulate_rt_scenario(n_days=28, seed=2026)
     tri = _truncate_triangle(sim["tri_full"], 28)
     fit = cr.smc2(
@@ -344,65 +525,6 @@ def make_triangles_and_smc_preview() -> None:
     _style_ax(ax_r)
     fig.tight_layout()
     fig.savefig(ASSETS / "reporting-triangles.png")
-    plt.close(fig)
-
-    # 2. smc-preview.png
-    fig, axes = plt.subplots(2, 2, figsize=(9.0, 5.4), dpi=160, sharex=True)
-    rt_q = summ["rt"]
-    strata_names = ["Stratum 1 (higher R0)", "Stratum 2 (moderate R0)"]
-    for s in range(2):
-        ax_rt = axes[0, s]
-        ax_rt.fill_between(
-            days, rt_q[0, s], rt_q[4, s], color=PALETTE[s], alpha=0.22
-        )
-        ax_rt.fill_between(
-            days, rt_q[1, s], rt_q[3, s], color=PALETTE[s], alpha=0.38
-        )
-        ax_rt.plot(
-            days, rt_q[2, s], color=PALETTE[s], lw=2.1, label="Posterior"
-        )
-        ax_rt.plot(
-            days,
-            sim["rt_true"][s],
-            color="#111111",
-            ls="--",
-            lw=1.5,
-            label="True R_t",
-        )
-        ax_rt.axhline(1.0, color="#9AA5B1", ls=":", lw=1.0)
-        ax_rt.set_title(strata_names[s])
-        if s == 0:
-            ax_rt.set_ylabel("Reproduction number R_t")
-        ax_rt.legend(frameon=False, fontsize=8, loc="upper right")
-        _style_ax(ax_rt)
-
-        ax_nc = axes[1, s]
-        ax_nc.bar(
-            days,
-            obs_partial[s],
-            color="#CBD5E1",
-            width=0.72,
-            label="Partial reports",
-        )
-        ax_nc.fill_between(
-            days, nc_q[0, s], nc_q[4, s], color=PALETTE[s], alpha=0.24
-        )
-        ax_nc.plot(days, nc_q[2, s], color=PALETTE[s], lw=2.0, label="Nowcast")
-        ax_nc.plot(
-            days, obs_full[s], color="#111111", ls="--", lw=1.2, label="Final"
-        )
-        ax_nc.set_xlabel("Day")
-        if s == 0:
-            ax_nc.set_ylabel("Cases by onset day")
-        ax_nc.legend(frameon=False, fontsize=8, loc="upper left")
-        _style_ax(ax_nc)
-
-    fig.suptitle(
-        "Real-time two-stratum SMC2 inference on right-truncated data (day 28)",
-        fontsize=11.5,
-    )
-    fig.tight_layout()
-    fig.savefig(ASSETS / "smc-preview.png")
     plt.close(fig)
 
 
@@ -719,9 +841,10 @@ def make_benchmarks() -> None:
 
 def main() -> None:
     ASSETS.mkdir(parents=True, exist_ok=True)
+    make_three_towns()
     make_getting_started_compare()
     make_modifiers()
-    make_triangles_and_smc_preview()
+    make_reporting_triangles()
     make_realtime_gif()
     make_benchmarks()
     print("Generated all assets in", ASSETS)

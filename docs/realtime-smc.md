@@ -1,8 +1,14 @@
 # Real-time SMC2 and online updates
 
+`composablerecurrences` includes a lightweight C99 sequential Monte Carlo taster (`smc`, `smc2`, and `update`) built directly on its recurrence and reporting-triangle operators.
+Dedicated stand-alone SMC2 tooling belongs in a separate inference package, while this taster demonstrates fast online filtering and adaptive hyperparameter estimation.
 When innovation scales or observation overdispersion are unknown, `smc2` pairs an outer particle filter over $\theta = (\sigma_{\text{global}}, \sigma_{\text{local}}, \phi, \text{dispersion})$ with particle marginal Metropolis-Hastings rejuvenation sweeps.
 By default `smc` uses a Negative Binomial likelihood (`dispersion = 10.0`), and `smc2` estimates dispersion on `[2.0, 50.0]` (`0.0` selects Poisson).
 Following Chopin, Jacob, and Papaspiliopoulos (2013), if PMMH acceptance falls below `min_accept_rate` (default `0.2`), the filter doubles the inner particle count up to `max_particles` (default `4 * n_particles`) using an exchange importance reweighting step.
+
+!!! tip "Full flexibility in Julia and companion R package"
+    For custom state-space and inference models with automatic differentiation, GPU or Reactant execution, custom Julia modifiers and couplings, and `Turing.jl` or [`EpiAware`](https://epiaware.org) integration, use [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
+    A companion R package, [`composablerecurrences`](https://seabbs-bot.github.io/composablerecurrences/), provides the same C inference taster in R.
 
 ![Real-time SMC2 evolution across incoming case horizons](assets/realtime-smc2.gif)
 
