@@ -169,3 +169,92 @@ def test_window_sums_and_growth_solver() -> None:
     assert float(g["rate"]) > 0.0
     assert g["history"].shape == (2, 5)
     np.testing.assert_allclose(g["profile"].sum(), 1.0, rtol=1e-12)
+
+
+def test_compose_delays_1d_chain_and_multistrata() -> None:
+    d1 = np.array([0.2, 0.5, 0.3])
+    d2 = np.array([0.1, 0.6, 0.3])
+    d3 = np.array([0.5, 0.5])
+
+    comp2 = cr.compose_delays([d1, d2])
+    assert comp2.shape == (d1.size + d2.size - 1,)
+    np.testing.assert_allclose(comp2, np.convolve(d1, d2), rtol=1e-12)
+    assert comp2.sum() == pytest.approx(1.0)
+
+    comp3 = cr.compose_delays([d1, d2, d3])
+    np.testing.assert_allclose(
+        comp3, np.convolve(np.convolve(d1, d2), d3), rtol=1e-12
+    )
+
+    d1_2s = np.array([[0.2, 0.8], [0.6, 0.4]], order="F")
+    d2_2s = np.array([0.25, 0.75])
+    comp_2s = cr.compose_delays([d1_2s, d2_2s], n_strata=2)
+    assert comp_2s.shape == (2, 3)
+    np.testing.assert_allclose(
+        comp_2s[0], np.convolve(d1_2s[0], d2_2s), rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        comp_2s[1], np.convolve(d1_2s[1], d2_2s), rtol=1e-12
+    )
+
+
+def test_preallocated_out_buffers_across_operators() -> None:
+    gi = np.array([0.3, 0.5, 0.2])
+    hist = np.array([10.0, 12.0, 15.0])
+    rt = np.full(8, 1.2)
+
+    out_rec = np.empty(8, dtype=np.float64, order="F")
+    res_rec = cr.recurrence_simple(gi, rt, history=hist, out=out_rec)
+    assert res_rec is out_rec
+
+    out_dep = np.empty(8, dtype=np.float64, order="F")
+    out_fp = np.empty(1, dtype=np.float64, order="F")
+    res_dep = cr.recurrence_depletion(
+        gi,
+        rt,
+        population=500.0,
+        history=hist,
+        out=out_dep,
+        final_pool_out=out_fp,
+    )
+    assert res_dep["values"] is out_dep
+    assert res_dep["final_pool"] is out_fp
+
+    delay = np.array([0.2, 0.5, 0.3])
+    out_conv = np.empty(8, dtype=np.float64, order="F")
+    res_conv = cr.convolve(out_rec, delay, out=out_conv)
+    assert res_conv is out_conv
+    np.testing.assert_allclose(
+        res_conv, np.convolve(out_rec, delay)[:8], rtol=1e-12
+    )
+
+    out_contrib = np.empty((3, 8), dtype=np.float64, order="F")
+    res_contrib = cr.contributions(
+        out_rec, delay, stop=8, indexing="primary", out=out_contrib
+    )
+    assert res_contrib is out_contrib
+
+    gains = np.full((1, 2, 4), 1.2, order="F")
+    out_sp = np.empty((1, 2, 4), dtype=np.float64, order="F")
+    res_sp = cr.step_particles(
+        gi,
+        gain=gains,
+        history=hist,
+        n_times=2,
+        n_particles=4,
+        n_strata=1,
+        out=out_sp,
+    )
+    assert res_sp["values"] is out_sp
+
+    out_cd = np.empty((2, 3), dtype=np.float64, order="F")
+    res_cd = cr.compose_delays([[0.5, 0.5], [0.4, 0.6]], n_strata=2, out=out_cd)
+    assert res_cd is out_cd
+
+    bad_c_order = np.empty((2, 8), dtype=np.float64, order="C")
+    with pytest.raises(ValueError, match="Fortran"):
+        cr.convolve(np.ones((2, 8), order="F"), delay, out=bad_c_order)
+    with pytest.raises(ValueError, match="shape"):
+        cr.convolve(
+            out_rec, delay, out=np.empty(4, dtype=np.float64, order="F")
+        )
