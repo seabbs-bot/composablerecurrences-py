@@ -1,0 +1,36 @@
+{
+  "microbenchmarks": [
+    {
+      "T": 120,
+      "cr_convolve_ms": 0.00799999907030724,
+      "numpy_convolve_ms": 0.0009159994078800082,
+      "scipy_convolve_ms": 0.006250000296859071,
+      "python_convolve_ms": 0.10795799971674569,
+      "cr_recurrence_ms": 0.007833001291146502,
+      "python_recurrence_ms": 0.09662500087870285
+    },
+    {
+      "T": 1000,
+      "cr_convolve_ms": 0.012542001059046015,
+      "numpy_convolve_ms": 0.0017909987946040928,
+      "scipy_convolve_ms": 0.007208000170066953,
+      "python_convolve_ms": 0.8951670006354107,
+      "cr_recurrence_ms": 0.013291999493958429,
+      "python_recurrence_ms": 0.8385840010305401
+    },
+    {
+      "T": 10000,
+      "cr_convolve_ms": 0.03787500099861063,
+      "numpy_convolve_ms": 0.009499999578110874,
+      "scipy_convolve_ms": 0.015875000826781616,
+      "python_convolve_ms": 9.228458999132272,
+      "cr_recurrence_ms": 0.05054199937148951,
+      "python_recurrence_ms": 8.460166000077152
+    }
+  ],
+  "inference_ms": {
+    "smc_256_particles_28d": 4.544792000160669,
+    "online_update_1d": 0.2309159990545595,
+    "smc2_24x120_nowcast_28d": 718.7727500004257
+  }
+}

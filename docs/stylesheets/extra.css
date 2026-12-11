@@ -1,0 +1,5 @@
+:root > * {
+  --md-primary-fg-color: #0b4f6c;
+  --md-primary-fg-color--dark: #07384d;
+  --md-accent-fg-color: #2a9d8f;
+}

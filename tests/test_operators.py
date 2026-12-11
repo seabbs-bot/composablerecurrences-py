@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import composablerecurrences as cr
+
+
+def test_mixing_matrix_modes() -> None:
+    ind = cr.mixing_matrix(3, "independent")
+    np.testing.assert_allclose(ind, np.eye(3))
+
+    uni = cr.mixing_matrix(3, "uniform")
+    np.testing.assert_allclose(uni, np.full((3, 3), 1.0 / 3.0))
+
+    assort = cr.mixing_matrix(3, "assortative", epsilon=0.2)
+    np.testing.assert_allclose(assort.sum(axis=1), np.ones(3))
+    np.testing.assert_allclose(np.diag(assort), np.full(3, 0.8))
+
+    pop = cr.mixing_matrix(2, "population", weights=[300.0, 100.0])
+    np.testing.assert_allclose(pop[0], [0.75, 0.25])
+    np.testing.assert_allclose(pop[1], [0.75, 0.25])
+
+
+def test_recurrence_simple_matches_hand_calculation() -> None:
+    gi = np.array([0.3, 0.5, 0.2])
+    hist = np.array([10.0, 12.0, 15.0])
+    rt = np.array([1.2, 1.1, 0.9, 1.0])
+    out = cr.recurrence_simple(gi, rt, history=hist)
+
+    expected = np.empty_like(rt)
+    buf = list(hist)
+    for t in range(rt.size):
+        val = rt[t] * (0.3 * buf[-1] + 0.5 * buf[-2] + 0.2 * buf[-3])
+        expected[t] = val
+        buf.append(val)
+    np.testing.assert_allclose(out, expected, rtol=1e-12)
+
+
+def test_recurrence_depletion_bounds_and_state() -> None:
+    gi = np.array([0.4, 0.4, 0.2])
+    rt = np.full(20, 2.2)
+    res = cr.recurrence_depletion(
+        gi, rt, population=500.0, history=[10.0, 12.0, 15.0], form="hazard"
+    )
+    assert res["values"].shape == (20,)
+    assert res["final_pool"].shape == (1,)
+    assert np.all(res["values"] >= 0.0)
+    assert float(res["values"].sum()) <= 500.0 + 1e-6
+
+
+def test_composable_modifiers_and_multipool_flow() -> None:
+    gi = cr.Kernel(np.array([0.4, 0.4, 0.2]), per_stratum=False)
+    coup = cr.mixing_matrix(2, "assortative", epsilon=0.1)
+    depl = cr.ModDepletion(
+        population=[1000.0, 800.0],
+        form="hazard",
+        n_pools=2,
+        into_pool=0,
+        flows=[cr.Flow(from_pool=1, to_pool=2, demand=0.05, form="share")],
+        init_pools=np.array([[990.0, 790.0], [0.0, 0.0]]),
+    )
+    redist = cr.ModRedistribute(
+        matrix=np.array([[0.9, 0.1], [0.2, 0.8]]),
+        intensity=0.5,
+    )
+    alloc = cr.ModAllocate(strata_groups=[[0, 1]], totals=250.0)
+    clamp = cr.ModScaleClamp(scale=1.0, clamp_lo=0.0, clamp_hi=120.0)
+    rec = cr.ModRecentExp(weights=[0.5, 0.3, 0.2], coeff=-0.002)
+
+    st_len, tr_rows = cr.recurrence_sizes(
+        gi, modifiers=[depl, redist, alloc, clamp, rec], n_strata=2
+    )
+    assert st_len > 0
+    assert tr_rows > 0
+
+    out = cr.recurrence(
+        gi,
+        gain=np.full((2, 12), 1.6),
+        history=np.array([[5.0, 7.0, 10.0], [4.0, 5.0, 6.0]]),
+        coupling=coup,
+        modifiers=[depl, redist, alloc, clamp, rec],
+        return_state=True,
+    )
+    assert out["values"].shape == (2, 12)
+    assert np.all(out["values"] <= 120.0 + 1e-9)
+    assert out["state"].shape == (st_len,)
+
+
+def test_step_particles_matches_deterministic_single_trajectory() -> None:
+    gi = np.array([0.25, 0.5, 0.25])
+    rt = np.full((1, 8), 1.3)
+    det = cr.recurrence_simple(gi, rt[0], history=[8.0, 10.0, 12.0])
+
+    # Run 4 particles with identical gains across particles
+    gains = np.full((1, 1, 4), 1.3, order="F")
+    state = None
+    hist: np.ndarray | None = np.array([[8.0, 10.0, 12.0]], order="F")
+    stepped = []
+    for t in range(8):
+        res = cr.step_particles(
+            gi,
+            gain=gains,
+            history=hist,
+            state=state,
+            start=t + 1,
+            n_particles=4,
+            n_strata=1,
+            return_state=True,
+        )
+        stepped.append(res["values"][0, 0, :])
+        state = res["state"]
+        hist = None
+    step_arr = np.column_stack(stepped)
+    for p in range(4):
+        np.testing.assert_allclose(step_arr[p], det, rtol=1e-12)
+
+
+def test_convolve_contributions_and_table_truncation() -> None:
+    x = np.array([10.0, 20.0, 40.0, 30.0, 25.0])
+    delay = np.array([0.2, 0.5, 0.3])
+
+    rep = cr.convolve(x, delay)
+    ref = np.convolve(x, delay)[: x.size]
+    np.testing.assert_allclose(rep, ref, rtol=1e-12)
+
+    tri_trunc = cr.contributions(x, delay, stop=5, indexing="primary")
+    assert tri_trunc.shape == (3, 5)
+    np.testing.assert_allclose(
+        tri_trunc.sum(axis=0), [10.0, 20.0, 40.0, 21.0, 5.0], rtol=1e-12
+    )
+
+    tri_full = cr.contributions(
+        x, delay, stop=x.size + delay.size - 1, indexing="primary"
+    )
+    assert tri_full.shape == (3, 5)
+    np.testing.assert_allclose(tri_full.sum(axis=0), x, rtol=1e-12)
+
+    trunc = cr.table_contributions(tri_full, start=1, stop=4)
+    assert trunc.shape == (3, 4)
+    assert trunc[1, 3] == pytest.approx(0.0)
+    assert trunc[2, 2] == pytest.approx(0.0)
+    assert trunc[0, 3] == pytest.approx(tri_full[0, 3])
+
+    tri_3d = np.stack([tri_full, tri_full * 2.0], axis=0)
+    trunc_3d = cr.table_contributions(tri_3d, start=1, stop=4)
+    assert trunc_3d.shape == (2, 3, 4)
+    assert trunc_3d[1, 0, 3] == pytest.approx(2.0 * tri_full[0, 3])
+
+    # Transpose operator adjoint identity <Ax, y> == <x, A^T y>
+    y = np.array([1.0, 2.0, 1.5, 0.5, 3.0])
+    adj = cr.convolve(y, delay, transpose=True)
+    assert np.dot(rep, y) == pytest.approx(np.dot(x, adj), rel=1e-12)
+
+
+def test_window_sums_and_growth_solver() -> None:
+    x = np.arange(1.0, 11.0)
+    ws = cr.window_sums(x, ends=[3, 7, 10], firsts=[1, 4, 8])
+    np.testing.assert_allclose(ws, [6.0, 22.0, 27.0])
+
+    gi = np.array([0.2, 0.5, 0.3])
+    g = cr.growth(
+        gi,
+        r0=[1.4, 1.2],
+        coupling=cr.mixing_matrix(2, "assortative", epsilon=0.1),
+        initial_infections=50.0,
+        n_history=5,
+    )
+    assert float(g["rate"]) > 0.0
+    assert g["history"].shape == (2, 5)
+    np.testing.assert_allclose(g["profile"].sum(), 1.0, rtol=1e-12)
