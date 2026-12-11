@@ -3,7 +3,13 @@
 `composablerecurrences` provides discrete-time epidemic recurrences, delay convolutions, reporting-triangle nowcasting, and sequential Monte Carlo (`smc` and `smc2`) backed by compiled C and trimmed Julia via [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
 Because the C loader caches prebuilt shared libraries automatically, calling the package requires no manual Julia installation.
 
-In this guide we introduce the core concepts behind renewal and delay models, simulate a right-truncated two-stratum outbreak, fit both a naive partial-count filter and a triangle-aware `smc2` model, and compare both against the true trajectory before updating online with `update`.
+In this guide we introduce the core concepts behind renewal and delay models.
+We simulate a right-truncated two-stratum outbreak, fit both a naive partial-count filter and a triangle-aware `smc2` model, and compare both against the true trajectory before updating online with `update`.
+Notice that `smc`, `smc2`, and `update` form a lightweight C99 sequential Monte Carlo taster, while dedicated stand-alone SMC2 tooling belongs in a separate inference package.
+
+!!! tip "Full flexibility in Julia and companion R package"
+    For custom Julia modifiers and couplings, automatic differentiation, GPU or Reactant execution, and `Turing.jl` or [`EpiAware`](https://epiaware.org) integration, see [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
+    A companion R package, [`composablerecurrences`](https://seabbs-bot.github.io/composablerecurrences/), provides the same compiled operators and C inference taster in R.
 
 ## Key concepts in real-time outbreak modelling
 
@@ -168,3 +174,5 @@ fit_updated = fit_naive.update(partial_cases[:, -2:])
 - Compose multi-pool depletion, flows, and feedback in [Modifiers and pipelines](modifiers.md).
 - Inspect delay matrices and truncation operators in [Reporting triangles](reporting-triangles.md).
 - Explore animated daily updates in [Real-time SMC2](realtime-smc.md) and pure-Python speedups in [Benchmarks](benchmarks.md).
+- For full model customisation, automatic differentiation, and GPU or Reactant execution, explore [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
+- For the companion R interface, see [`composablerecurrences` for R](https://seabbs-bot.github.io/composablerecurrences/).
