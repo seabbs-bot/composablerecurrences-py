@@ -357,7 +357,7 @@ def test_general_arp_smc_and_smc2() -> None:
 
     with pytest.raises(ValueError, match="phi"):
         cr.smc(
-            sim["cases"][0], gi=sim["gi"], delay=sim["delay"], phi=[1.5, -0.8]
+            sim["cases"][0], gi=sim["gi"], delay=sim["delay"], phi=[1.5, -0.3]
         )
 
     fit2 = cr.smc2(

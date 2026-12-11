@@ -1,3 +1,5 @@
+"""Modifier descriptors and ctypes packing helpers."""
+
 from __future__ import annotations
 
 import ctypes
@@ -49,16 +51,24 @@ class CscMatrixLike(Protocol):
     """Structural type for sparse CSC matrices compatible with coupling."""
 
     @property
-    def shape(self) -> tuple[int, ...]: ...
+    def shape(self) -> tuple[int, ...]:
+        """Matrix dimensions ``(S, S)``."""
+        ...
 
     @property
-    def indptr(self) -> Any: ...
+    def indptr(self) -> Any:
+        """CSC column-pointer array."""
+        ...
 
     @property
-    def indices(self) -> Any: ...
+    def indices(self) -> Any:
+        """CSC row-index array."""
+        ...
 
     @property
-    def data(self) -> Any: ...
+    def data(self) -> Any:
+        """CSC non-zero value array."""
+        ...
 
 
 CouplingLike = ArrayLike | CscMatrixLike | None
@@ -123,6 +133,7 @@ class Kernel:
     indexing: IndexingKind = "secondary"
 
     def __post_init__(self) -> None:
+        """Validate indexing mode and coerce weights to Fortran float64."""
         arr = as_f64(self.weights)
         if self.indexing not in ("secondary", "primary"):
             raise ValueError(

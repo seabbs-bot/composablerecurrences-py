@@ -1,4 +1,4 @@
-"""Composable epidemiological recurrences backed by prebuilt C99 and SMC2."""
+"""Composable epidemiological recurrences backed by a trimmed Julia library."""
 
 from ._loader import abi_version, get_lib, has_lib, lib_path
 from .modifiers import (
@@ -12,6 +12,7 @@ from .modifiers import (
     ModScaleClamp,
 )
 from .operators import (
+    compose_delays,
     contributions,
     convolve,
     growth,
@@ -42,6 +43,7 @@ __all__ = [
     "SmcSpec",
     "__version__",
     "abi_version",
+    "compose_delays",
     "contributions",
     "convolve",
     "get_lib",
