@@ -35,9 +35,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://seabbs-bot.github.io/composablerecurrences-py/"
-Repository = "https://github.com/seabbs-bot/composablerecurrences-py"
-Issues = "https://github.com/seabbs-bot/composablerecurrences-py/issues"
+Homepage = "https://seabbs.github.io/composablerecurrences-py/"
+Repository = "https://github.com/seabbs/composablerecurrences-py"
+Issues = "https://github.com/seabbs/composablerecurrences-py/issues"
 
 [dependency-groups]
 dev = [

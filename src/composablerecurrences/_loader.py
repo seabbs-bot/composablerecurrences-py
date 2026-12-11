@@ -64,19 +64,23 @@ CR_PROPOSAL_RW_DIAG: Final[int] = 2
 _RELEASE_ASSETS: Final[dict[str, tuple[str, str]]] = {
     "linux-x86_64": (
         "libcomposablerecurrences-linux-x86_64.tar.gz",
-        "",  # TODO_SHA256_linux-x86_64
+        "0c7c3ce6c1a7b6e945304670b80090b9"
+        "580cb3f0482ea847bf8f9368778a3cde",
     ),
     "linux-aarch64": (
         "libcomposablerecurrences-linux-aarch64.tar.gz",
-        "",  # TODO_SHA256_linux-aarch64
+        "c123496d895d08b98aae260691a5ebd7"
+        "87303bb3b4255d224468352619fc3473",
     ),
     "macos-aarch64": (
         "libcomposablerecurrences-macos-aarch64.tar.gz",
-        "",  # TODO_SHA256_macos-aarch64
+        "c16d7780e0316a1c457073d74fc414d0"
+        "1dce312231c32f46cb953b19f4538c76",
     ),
     "windows-x86_64": (
         "libcomposablerecurrences-windows-x86_64.zip",
-        "",  # TODO_SHA256_windows-x86_64
+        "8894cdb535227cb3302a4b9adefd26f5"
+        "1b66c76d854befa12d89d35a06c2694f",
     ),
 }
 
@@ -340,7 +344,7 @@ def _download_bundle(dest: Path, target: str) -> Path:
     base_url = os.environ.get("COMPOSABLERECURRENCES_RELEASE_BASE", "").strip()
     if not base_url:
         base_url = (
-            "https://github.com/seabbs-bot/"
+            "https://github.com/seabbs/"
             f"composablerecurrences/releases/download/{tag}"
         )
     url = f"{base_url.rstrip('/')}/{asset}"

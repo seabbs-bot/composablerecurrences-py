@@ -5,7 +5,7 @@ The general `recurrence` operator executes an ordered pipeline of compiled C mod
 !!! tip "Full flexibility in Julia and companion R package"
     `composablerecurrences` exposes the precompiled modifier stages from [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
     Use [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org) directly in Julia to write custom modifiers and couplings, differentiate through pipelines with automatic differentiation, run on GPUs or Reactant, and integrate with `Turing.jl` and [`EpiAware`](https://epiaware.org).
-    The companion R package [`composablerecurrences`](https://seabbs-bot.github.io/composablerecurrences/) exposes the same precompiled modifier stages in R.
+    The companion R package [`composablerecurrences`](https://seabbs.github.io/composablerecurrences/) exposes the same precompiled modifier stages in R.
 
 ![Composing modifier stages at identical base R_t](assets/modifiers.png)
 

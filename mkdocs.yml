@@ -1,7 +1,7 @@
 site_name: composablerecurrences
-site_url: https://seabbs-bot.github.io/composablerecurrences-py/
-repo_url: https://github.com/seabbs-bot/composablerecurrences-py
-repo_name: seabbs-bot/composablerecurrences-py
+site_url: https://seabbs.github.io/composablerecurrences-py/
+repo_url: https://github.com/seabbs/composablerecurrences-py
+repo_name: seabbs/composablerecurrences-py
 
 theme:
   name: material

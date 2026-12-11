@@ -9,7 +9,7 @@ Notice that `smc`, `smc2`, and `update` form a compiled trimmed-Julia sequential
 
 !!! tip "Full flexibility in Julia and companion R package"
     For custom Julia modifiers and couplings, automatic differentiation, GPU or Reactant execution, and `Turing.jl` or [`EpiAware`](https://epiaware.org) integration, see [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
-    A companion R package, [`composablerecurrences`](https://seabbs-bot.github.io/composablerecurrences/), provides the same compiled operators and C inference taster in R.
+    A companion R package, [`composablerecurrences`](https://seabbs.github.io/composablerecurrences/), provides the same compiled operators and inference engine in R.
 
 ## Key concepts in real-time outbreak modelling
 
@@ -175,4 +175,4 @@ fit_updated = fit_naive.update(partial_cases[:, -2:])
 - Inspect delay matrices and truncation operators in [Reporting triangles](reporting-triangles.md).
 - Explore animated daily updates in [Real-time SMC2](realtime-smc.md) and pure-Python speedups in [Benchmarks](benchmarks.md).
 - For full model customisation, automatic differentiation, and GPU or Reactant execution, explore [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
-- For the companion R interface, see [`composablerecurrences` for R](https://seabbs-bot.github.io/composablerecurrences/).
+- For the companion R interface, see [`composablerecurrences` for R](https://seabbs.github.io/composablerecurrences/).
