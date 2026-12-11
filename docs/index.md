@@ -14,7 +14,7 @@ Composable recurrences, reporting triangles, and real-time sequential Monte Carl
 
 - Many infectious disease models combine discrete-time recurrences, where each step depends on earlier values, with convolutions, where a delay spreads one series into another.
 - Instead of writing custom loops for each variant, `composablerecurrences` provides composable operators for multi-strata mixing, susceptible depletion, vaccination and waning flows, and cohort or report-time delays.
-- It computes right-truncated reporting triangles and runs a C99 sequential Monte Carlo taster (`smc()`, `smc2()`, and `update()`) for joint multi-location $R_t$ estimation, online updating, and real-time nowcasting.
+- It computes right-truncated reporting triangles and runs a compiled sequential Monte Carlo taster (`smc()`, `smc2()`, and `update()`) for joint multi-location $R_t$ estimation, online updating, and real-time nowcasting.
 - All operators call the prebuilt `libcomposablerecurrences` shared library compiled from [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org) and cached automatically on first use, so no Julia installation is needed.
 - For full flexibility, use [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org) directly in Julia to write custom modifiers and couplings, differentiate models with automatic differentiation, run on GPUs or Reactant, and integrate with `Turing.jl` and [`EpiAware`](https://epiaware.org).
 - A companion R package, [`composablerecurrences`](https://seabbs-bot.github.io/composablerecurrences/), provides the same compiled operators and C inference taster for R workflows.
@@ -193,7 +193,7 @@ fig.tight_layout()
 
 The package includes a lightweight C-level sequential Monte Carlo taster (`smc()`, `smc2()`, and `update()`) built directly on its recurrence and reporting-triangle operators.
 Dedicated stand-alone SMC2 tooling belongs in a separate inference package, while this taster demonstrates fast online filtering and adaptive hyperparameter estimation inside `composablerecurrences`.
-It uses Negative Binomial observations by default (`dispersion=0.0` selects Poisson) and updates both latent $R_t$ and right-truncated case nowcasts as new reporting horizons arrive.
+It uses Negative Binomial observations (`dispersion > 0`), supports delay chains, AR($p$), day-of-week effects, and case right-truncation, and updates both latent $R_t$ and nowcasts as new reporting horizons arrive.
 
 ![Real-time Negative Binomial SMC2 nowcasts and Rt estimates across reporting horizons](assets/realtime-smc2.gif)
 

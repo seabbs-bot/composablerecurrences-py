@@ -19,7 +19,10 @@ gi = np.array([0.15, 0.45, 0.25, 0.15])
 delay = np.array([0.10, 0.30, 0.30, 0.20, 0.10])
 inf = cr.recurrence_simple(gi, np.full(28, 1.25), history=[20, 24, 29, 35])
 tri_exp = cr.contributions(inf, delay, stop=28 + delay.size - 1)
-tri_obs = rng.poisson(tri_exp).astype(float)
+nb_p = 15.0 / (15.0 + np.maximum(tri_exp, 1e-12))
+tri_obs = np.where(
+    tri_exp > 0.0, rng.negative_binomial(15.0, nb_p), 0
+).astype(float)
 
 for lag in range(delay.size):
     for t in range(28):

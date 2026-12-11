@@ -787,7 +787,7 @@ def make_benchmarks() -> None:
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(9.0, 3.9), dpi=160)
 
     conv_labels = [
-        "composablerecurrences\n(C99)",
+        "composablerecurrences\n(trimmed Julia)",
         "numpy.convolve",
         "scipy.signal\nconvolve",
         "Pure Python\nloop",
