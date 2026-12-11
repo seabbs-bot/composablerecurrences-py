@@ -1,0 +1,37 @@
+version: '3'
+
+tasks:
+  sync:
+    desc: Sync Python environment and compile C extension via uv
+    cmds:
+      - uv sync --all-groups
+
+  lint:
+    desc: Run ruff lint and format checks
+    cmds:
+      - uv run ruff check src tests scripts
+      - uv run ruff format --check src tests scripts
+
+  typecheck:
+    desc: Run strict mypy checks
+    cmds:
+      - uv run mypy src
+
+  test:
+    desc: Run pytest suite with coverage
+    cmds:
+      - uv run pytest -v --cov=composablerecurrences
+
+  docs-assets:
+    desc: Regenerate plots, GIF, and benchmark measurements
+    cmds:
+      - uv run python scripts/generate_docs_assets.py
+
+  docs:
+    desc: Build strict MkDocs site
+    cmds:
+      - uv run mkdocs build --strict
+
+  check:
+    desc: Run all checks locally
+    deps: [lint, typecheck, test, docs]
