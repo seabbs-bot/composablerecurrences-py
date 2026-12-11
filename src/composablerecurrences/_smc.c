@@ -1,24 +1,32 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
-#include <math.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
-
-#if defined(_MSC_VER) && !defined(__cplusplus) && \
-    (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 199901L)
-#define inline __inline
-#endif
 
 #include "composablerecurrences.h"
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
-typedef int32_t (*cr_sizes_fn)(
-    int32_t *, int32_t *, const cr_kernel_t *, int32_t,
-    const cr_modifier_t *, int32_t
+typedef int32_t (*cr_compose_delays_fn)(
+    double *, const double *, const int32_t *, int32_t, int32_t
+);
+typedef int32_t (*cr_smc_run_fn)(const cr_smc_spec_t *, cr_smc_out_t *);
+typedef int32_t (*cr_smc2_run_fn)(const cr_smc2_spec_t *, cr_smc2_out_t *);
+typedef int32_t (*cr_recurrence_simple_fn)(
+    double *, const double *, int32_t, const double *, const double *,
+    const double *, const double *, int32_t, int32_t, int32_t
+);
+typedef int32_t (*cr_recurrence_depletion_fn)(
+    double *, double *, const double *, int32_t, const double *,
+    const double *, int32_t, int32_t, double, const double *,
+    const double *, const double *, int32_t, int32_t, int32_t
+);
+typedef int32_t (*cr_convolve_fn)(
+    double *, const double *, const cr_kernel_t *, const cr_param_t *,
+    const double *, int32_t, int32_t, int32_t, int32_t, int32_t
+);
+typedef int32_t (*cr_contributions_fn)(
+    double *, const double *, int32_t, const cr_kernel_t *,
+    const cr_param_t *, const double *, int32_t, int32_t, int32_t,
+    int32_t, int32_t
 );
 typedef int32_t (*cr_step_particles_fn)(
     double *, double *, double *, double *, const cr_kernel_t *,
@@ -26,1511 +34,935 @@ typedef int32_t (*cr_step_particles_fn)(
     const cr_param_t *, const cr_param_t *, const double *, int32_t,
     int32_t, const double *, int32_t, int32_t, int32_t, int32_t
 );
-typedef int32_t (*cr_contributions_fn)(
-    double *, const double *, int32_t, const cr_kernel_t *,
-    const cr_param_t *, const double *, int32_t, int32_t, int32_t,
-    int32_t, int32_t
-);
 
-/* Fast splitmix64 + xoshiro256** PRNG per run so SMC calls remain thread-safe
-   and reproducibly seeded from Python without global R RNG state. */
-typedef struct {
-  uint64_t s[4];
-  int has_spare;
-  double spare;
-} cr_rng_t;
-
-static inline uint64_t rotl64(uint64_t x, int k) {
-  return (x << k) | (x >> (64 - k));
-}
-
-static uint64_t splitmix64(uint64_t *x) {
-  uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
-}
-
-static void rng_seed(cr_rng_t *rng, uint64_t seed) {
-  uint64_t st = seed ^ 0x6a09e667f3bcc909ULL;
-  for (int i = 0; i < 4; ++i) {
-    rng->s[i] = splitmix64(&st);
-  }
-  rng->has_spare = 0;
-  rng->spare = 0.0;
-}
-
-static inline uint64_t rng_next(cr_rng_t *rng) {
-  uint64_t *s = rng->s;
-  const uint64_t res = rotl64(s[1] * 5ULL, 7) * 9ULL;
-  const uint64_t t = s[1] << 17;
-  s[2] ^= s[0];
-  s[3] ^= s[1];
-  s[1] ^= s[2];
-  s[0] ^= s[3];
-  s[2] ^= t;
-  s[3] = rotl64(s[3], 45);
-  return res;
-}
-
-static inline double rng_unif(cr_rng_t *rng) {
-  return ((rng_next(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-}
-
-static double rng_norm(cr_rng_t *rng) {
-  if (rng->has_spare) {
-    rng->has_spare = 0;
-    return rng->spare;
-  }
-  double u1 = rng_unif(rng);
-  if (u1 < 1e-300) {
-    u1 = 1e-300;
-  }
-  double u2 = rng_unif(rng);
-  double r = sqrt(-2.0 * log(u1));
-  double theta = 2.0 * M_PI * u2;
-  rng->spare = r * sin(theta);
-  rng->has_spare = 1;
-  return r * cos(theta);
-}
-
-static double rng_gamma(cr_rng_t *rng, double shape, double scale) {
-  if (!(shape > 0.0) || !(scale > 0.0) ||
-      !isfinite(shape) || !isfinite(scale)) {
-    return 0.0;
-  }
-  if (shape < 1.0) {
-    double g = rng_gamma(rng, shape + 1.0, scale);
-    double u = rng_unif(rng);
-    return g * pow(u, 1.0 / shape);
-  }
-  const double d = shape - 1.0 / 3.0;
-  const double c = 1.0 / sqrt(9.0 * d);
-  for (;;) {
-    double x = rng_norm(rng);
-    double v = 1.0 + c * x;
-    if (v <= 0.0) {
-      continue;
-    }
-    v = v * v * v;
-    double u = rng_unif(rng);
-    if (u < 1.0 - 0.0331 * (x * x) * (x * x)) {
-      return d * v * scale;
-    }
-    if (log(u) < 0.5 * x * x + d * (1.0 - v + log(v))) {
-      return d * v * scale;
-    }
-  }
-}
-
-static double rng_poisson(cr_rng_t *rng, double mu) {
-  if (!(mu > 0.0) || !isfinite(mu)) {
-    return 0.0;
-  }
-  if (mu < 30.0) {
-    double L = exp(-mu);
-    double k = 0.0;
-    double p = 1.0;
-    do {
-      k += 1.0;
-      p *= rng_unif(rng);
-    } while (p > L);
-    return k - 1.0;
-  }
-  /* Rejection-free normal+Gamma fallback is slightly biased; use Atkinson
-     PTRS algorithm via Ahrens-Dieter / rejection or small-mu loop. */
-  const double smu = sqrt(mu);
-  const double b = 0.931 + 2.53 * smu;
-  const double a = -0.059 + 0.02483 * b;
-  const double inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
-  const double v_r = 0.9277 - 3.6224 / (b - 2.0);
-  const double lmu = log(mu);
-  for (;;) {
-    double u = rng_unif(rng) - 0.5;
-    double v = rng_unif(rng);
-    double us = 0.5 - fabs(u);
-    double k = floor((2.0 * a / us + b) * u + mu + 0.43);
-    if (k < 0.0) {
-      continue;
-    }
-    if (us >= 0.07 && v <= v_r) {
-      return k;
-    }
-    if (us < 0.013 && v > us) {
-      continue;
-    }
-    if (log(v * inv_alpha / (a / (us * us) + b)) <=
-        -mu + k * lmu - lgamma(k + 1.0)) {
-      return k;
-    }
-  }
-}
-
-static double obs_loglik(double y, double mu, double disp) {
-  if (!isfinite(y)) {
-    return 0.0;
-  }
-  double m = (mu > 1e-12) ? mu : 1e-12;
-  if (disp <= 0.0) {
-    return y * log(m) - m - lgamma(y + 1.0);
-  }
-  return lgamma(y + disp) - lgamma(disp) - lgamma(y + 1.0) +
-         disp * log(disp / (disp + m)) + y * log(m / (disp + m));
-}
-
-static double obs_draw(cr_rng_t *rng, double mu, double disp) {
-  if (!(mu > 0.0) || !isfinite(mu)) {
-    return 0.0;
-  }
-  if (disp <= 0.0) {
-    return rng_poisson(rng, mu);
-  }
-  double scale = mu / disp;
-  if (!isfinite(scale) || !(scale > 0.0)) {
-    return 0.0;
-  }
-  double lam = rng_gamma(rng, disp, scale);
-  return rng_poisson(rng, lam);
-}
-
-static void systematic_resample(
-    cr_rng_t *rng, int32_t P, const double *w, int32_t *anc
-) {
-  double u0 = rng_unif(rng) / (double)P;
-  double csum = w[0];
-  int32_t j = 0;
-  for (int32_t i = 0; i < P; ++i) {
-    double u = u0 + (double)i / (double)P;
-    while (u > csum && j < P - 1) {
-      ++j;
-      csum += w[j];
-    }
-    anc[i] = j;
-  }
-}
+static struct {
+    int ready;
+    cr_compose_delays_fn compose_delays;
+    cr_smc_run_fn smc_run;
+    cr_smc2_run_fn smc2_run;
+    cr_recurrence_simple_fn recurrence_simple;
+    cr_recurrence_depletion_fn recurrence_depletion;
+    cr_convolve_fn convolve;
+    cr_contributions_fn contributions;
+    cr_step_particles_fn step_particles;
+} g_api = {0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
 typedef struct {
-  cr_sizes_fn sizes;
-  cr_step_particles_fn step_particles;
-  cr_contributions_fn contributions;
-  cr_kernel_t gi_kernel;
-  cr_coupling_t coupling;
-  const cr_modifier_t *mods;
-  int32_t n_mods;
-  int32_t state_len;
-  int32_t S;
-  int32_t T;
-  int32_t P;
-  int32_t L_delay;
-  int32_t start_time;
-  int32_t n_init_hist;
-  int32_t n_delay_tail;
-  int obs_mode;
-  const double *obs_cases;
-  const double *obs_tri;
-  const double *delay_w;
-  const double *rho;
-  const double *imports;
-  const double *init_hist;
-  const double *init_state;
-  const double *init_lrt;
-  const double *init_dtail;
-  const double *mu_log_r;
-  double ess_thresh;
-} cr_pf_spec_t;
+    Py_buffer views[32];
+    int count;
+} buf_pool_t;
 
-static double cr_pf_eval(
-    cr_rng_t *rng,
-    const cr_pf_spec_t *sp,
-    double sigma_global,
-    double sigma_local,
-    double phi,
-    double disp,
-    double init_sd,
-    double *state_cur,
-    double *state_tmp,
-    double *lrt_cur,
-    double *lrt_tmp,
-    double *rt_step,
-    double *y_step,
-    double *inf_buf,
-    double *inf_tmp,
-    double *log_w,
-    double *norm_w,
-    int32_t *anc_step,
-    int32_t *anc_mat,
-    double *lrt_all,
-    double *ess_out,
-    int record_out
+static void pool_release(buf_pool_t *pool) {
+    for (int i = 0; i < pool->count; ++i) {
+        PyBuffer_Release(&pool->views[i]);
+    }
+    pool->count = 0;
+}
+
+static int pool_get_f64(
+    buf_pool_t *pool,
+    PyObject *obj,
+    int writable,
+    int required,
+    Py_ssize_t min_elems,
+    double **out_ptr,
+    Py_ssize_t *out_len
 ) {
-  const int32_t S = sp->S;
-  const int32_t T = sp->T;
-  const int32_t P = sp->P;
-  const int32_t L_d = sp->L_delay;
-  const int32_t st_len = sp->state_len;
-  const int32_t tail_len = sp->n_delay_tail;
-  const int32_t tot_len = tail_len + T;
-  const size_t sp_bytes = (size_t)S * sizeof(double);
-  const size_t st_bytes = (size_t)st_len * sizeof(double);
-  const size_t ib_stride = (size_t)S * (size_t)tot_len;
-
-  memset(inf_buf, 0, ib_stride * (size_t)P * sizeof(double));
-  if (record_out) {
-    if (lrt_all != NULL) {
-      memset(lrt_all, 0, (size_t)S * (size_t)T * (size_t)P * sizeof(double));
-    }
-    if (ess_out != NULL) {
-      memset(ess_out, 0, (size_t)T * sizeof(double));
-    }
-    if (anc_mat != NULL) {
-      for (int32_t t = 0; t < T; ++t) {
-        for (int32_t p = 0; p < P; ++p) {
-          anc_mat[p + P * t] = p;
+    if (obj == Py_None) {
+        if (required) {
+            PyErr_SetString(PyExc_ValueError, "Required buffer argument is None");
+            return -1;
         }
-      }
-    }
-  }
-
-  if (sp->init_dtail != NULL && tail_len > 0) {
-    for (int32_t p = 0; p < P; ++p) {
-      memcpy(
-          inf_buf + (size_t)p * ib_stride,
-          sp->init_dtail + (size_t)p * (size_t)S * (size_t)tail_len,
-          (size_t)S * (size_t)tail_len * sizeof(double)
-      );
-    }
-  } else if (sp->init_hist != NULL && tail_len > 0) {
-    int32_t copy_n = (tail_len < sp->n_init_hist) ? tail_len : sp->n_init_hist;
-    int32_t src_off = sp->n_init_hist - copy_n;
-    int32_t dst_off = tail_len - copy_n;
-    for (int32_t p = 0; p < P; ++p) {
-      memcpy(
-          inf_buf + (size_t)p * ib_stride + (size_t)dst_off * (size_t)S,
-          sp->init_hist + (size_t)src_off * (size_t)S,
-          (size_t)S * (size_t)copy_n * sizeof(double)
-      );
-    }
-  }
-
-  int have_state = (sp->init_state != NULL);
-  if (have_state) {
-    memcpy(state_cur, sp->init_state, st_bytes * (size_t)P);
-  }
-  if (sp->init_lrt != NULL) {
-    memcpy(lrt_cur, sp->init_lrt, sp_bytes * (size_t)P);
-  } else {
-    for (int32_t p = 0; p < P; ++p) {
-      double g0 = (init_sd > 0.0) ? init_sd * rng_norm(rng) : 0.0;
-      for (int32_t k = 0; k < S; ++k) {
-        double l0 = (sigma_local > 0.0) ? sigma_local * rng_norm(rng) : 0.0;
-        lrt_cur[k + S * p] = sp->mu_log_r[k] + g0 + l0;
-      }
-    }
-  }
-
-  for (int32_t p = 0; p < P; ++p) {
-    log_w[p] = 0.0;
-    norm_w[p] = 1.0 / (double)P;
-  }
-
-  double total_ll = 0.0;
-  int weights_dirty = 0;
-  for (int32_t t = 0; t < T; ++t) {
-    int32_t t_abs = sp->start_time + t;
-    for (int32_t p = 0; p < P; ++p) {
-      double eta = (sigma_global > 0.0) ? sigma_global * rng_norm(rng) : 0.0;
-      for (int32_t k = 0; k < S; ++k) {
-        double eps = (sigma_local > 0.0) ? sigma_local * rng_norm(rng) : 0.0;
-        double prev = lrt_cur[k + S * p];
-        double mu_k = sp->mu_log_r[k];
-        double nxt = mu_k + phi * (prev - mu_k) + eta + eps;
-        if (nxt > 4.0) nxt = 4.0;
-        if (nxt < -4.0) nxt = -4.0;
-        lrt_cur[k + S * p] = nxt;
-        rt_step[k + S * p] = exp(nxt);
-      }
-    }
-
-    cr_param_t p_gain = cr_param_particle_strata(rt_step);
-    cr_param_t p_add;
-    const cr_param_t *add_ptr = NULL;
-    if (sp->imports != NULL) {
-      p_add = cr_param_strata_time(sp->imports);
-      add_ptr = &p_add;
-    }
-    int32_t st = sp->step_particles(
-        y_step, state_cur, NULL, NULL,
-        &sp->gi_kernel, &sp->coupling, sp->n_mods, sp->mods,
-        &p_gain, add_ptr,
-        have_state ? NULL : sp->init_hist,
-        have_state ? 0 : sp->n_init_hist,
-        0,
-        have_state ? state_cur : NULL,
-        t_abs, S, 1, P
-    );
-    if (st != CR_OK) {
-      return -INFINITY;
-    }
-    have_state = 1;
-
-    int32_t cur_slot = tail_len + t;
-    for (int32_t p = 0; p < P; ++p) {
-      double *ib_p = inf_buf + (size_t)p * ib_stride;
-      for (int32_t k = 0; k < S; ++k) {
-        ib_p[k + S * cur_slot] = y_step[k + S * p];
-        if (record_out && lrt_all != NULL) {
-          lrt_all[k + S * (t + T * p)] = lrt_cur[k + S * p];
+        *out_ptr = NULL;
+        if (out_len != NULL) {
+            *out_len = 0;
         }
-      }
+        return 0;
     }
-
-    double max_lw = -INFINITY;
-    int any_obs = 0;
-    for (int32_t p = 0; p < P; ++p) {
-      const double *ib_p = inf_buf + (size_t)p * ib_stride;
-      double ll_p = 0.0;
-      if (sp->obs_mode == 0) {
-        for (int32_t k = 0; k < S; ++k) {
-          double y_obs = sp->obs_cases[k + S * t];
-          if (isfinite(y_obs)) {
-            any_obs = 1;
-            double mu = 0.0;
-            int32_t d_max = (L_d - 1 < cur_slot) ? (L_d - 1) : cur_slot;
-            for (int32_t d = 0; d <= d_max; ++d) {
-              mu += sp->delay_w[k + S * d] * ib_p[k + S * (cur_slot - d)];
-            }
-            ll_p += obs_loglik(y_obs, sp->rho[k] * mu, disp);
-          }
-        }
-      } else {
-        int32_t d_max = (L_d - 1 < cur_slot) ? (L_d - 1) : cur_slot;
-        for (int32_t d = 0; d <= d_max; ++d) {
-          int32_t s_col = cur_slot - d;
-          for (int32_t k = 0; k < S; ++k) {
-            size_t tri_idx =
-                (size_t)k + (size_t)S * ((size_t)d + (size_t)L_d * s_col);
-            double y_obs = sp->obs_tri[tri_idx];
-            if (isfinite(y_obs)) {
-              any_obs = 1;
-              double w_kd = sp->delay_w[k + S * d];
-              double mu = sp->rho[k] * w_kd * ib_p[k + S * s_col];
-              ll_p += obs_loglik(y_obs, mu, disp);
-            }
-          }
-        }
-      }
-      log_w[p] += ll_p;
-      if (log_w[p] > max_lw) {
-        max_lw = log_w[p];
-      }
+    if (pool->count >= 32) {
+        PyErr_SetString(PyExc_RuntimeError, "Buffer pool capacity exceeded");
+        return -1;
     }
-
-    if (!isfinite(max_lw)) {
-      return -INFINITY;
+    int flags = PyBUF_F_CONTIGUOUS | PyBUF_FORMAT | (writable ? PyBUF_WRITABLE : 0);
+    Py_buffer *v = &pool->views[pool->count];
+    if (PyObject_GetBuffer(obj, v, flags) != 0) {
+        return -1;
     }
-
-    double sum_exp = 0.0;
-    for (int32_t p = 0; p < P; ++p) {
-      double ew = isfinite(log_w[p]) ? exp(log_w[p] - max_lw) : 0.0;
-      norm_w[p] = ew;
-      sum_exp += ew;
-    }
-    if (!(sum_exp > 0.0) || !isfinite(sum_exp)) {
-      return -INFINITY;
-    }
-
-    if (any_obs) {
-      total_ll += max_lw + log(sum_exp / (double)P);
-      weights_dirty = 1;
-    }
-
-    double sum_sq = 0.0;
-    for (int32_t p = 0; p < P; ++p) {
-      norm_w[p] /= sum_exp;
-      sum_sq += norm_w[p] * norm_w[p];
-    }
-    double ess = 1.0 / sum_sq;
-    if (record_out && ess_out != NULL) {
-      ess_out[t] = ess;
-    }
-
-    int do_resamp =
-        (any_obs && ess < sp->ess_thresh * (double)P) ||
-        (t == T - 1 && weights_dirty);
-    if (do_resamp) {
-      systematic_resample(rng, P, norm_w, anc_step);
-      for (int32_t p = 0; p < P; ++p) {
-        int32_t a = anc_step[p];
-        memcpy(
-            state_tmp + (size_t)p * (size_t)st_len,
-            state_cur + (size_t)a * (size_t)st_len,
-            st_bytes
+    pool->count += 1;
+    if (v->itemsize != (Py_ssize_t)sizeof(double) || v->format == NULL ||
+        v->format[0] != 'd') {
+        PyErr_SetString(
+            PyExc_TypeError, "Buffer must be Fortran-contiguous float64"
         );
-        memcpy(
-            lrt_tmp + (size_t)p * (size_t)S,
-            lrt_cur + (size_t)a * (size_t)S,
-            sp_bytes
+        return -1;
+    }
+    Py_ssize_t n_elems = v->len / (Py_ssize_t)sizeof(double);
+    if (n_elems < min_elems) {
+        PyErr_Format(
+            PyExc_ValueError,
+            "Buffer too small: got %zd float64 elements, need %zd",
+            n_elems,
+            min_elems
         );
-        memcpy(
-            inf_tmp + (size_t)p * ib_stride,
-            inf_buf + (size_t)a * ib_stride,
-            (size_t)S * (size_t)(cur_slot + 1) * sizeof(double)
+        return -1;
+    }
+    *out_ptr = (double *)v->buf;
+    if (out_len != NULL) {
+        *out_len = n_elems;
+    }
+    return 0;
+}
+
+static int pool_get_i32(
+    buf_pool_t *pool,
+    PyObject *obj,
+    Py_ssize_t min_elems,
+    const int32_t **out_ptr
+) {
+    if (pool->count >= 32) {
+        PyErr_SetString(PyExc_RuntimeError, "Buffer pool capacity exceeded");
+        return -1;
+    }
+    Py_buffer *v = &pool->views[pool->count];
+    if (PyObject_GetBuffer(obj, v, PyBUF_F_CONTIGUOUS | PyBUF_FORMAT) != 0) {
+        return -1;
+    }
+    pool->count += 1;
+    if (v->itemsize != 4 || v->format == NULL ||
+        (v->format[0] != 'i' && v->format[0] != 'l')) {
+        PyErr_SetString(
+            PyExc_TypeError, "Buffer must be contiguous int32"
         );
-        log_w[p] = 0.0;
-        norm_w[p] = 1.0 / (double)P;
-        if (record_out && anc_mat != NULL) {
-          anc_mat[p + P * t] = a;
-        }
-      }
-      memcpy(state_cur, state_tmp, st_bytes * (size_t)P);
-      memcpy(lrt_cur, lrt_tmp, sp_bytes * (size_t)P);
-      memcpy(inf_buf, inf_tmp, ib_stride * (size_t)P * sizeof(double));
-      weights_dirty = 0;
-    } else {
-      if (record_out && anc_mat != NULL) {
-        for (int32_t p = 0; p < P; ++p) {
-          anc_mat[p + P * t] = p;
-        }
-      }
-      if (any_obs) {
-        for (int32_t p = 0; p < P; ++p) {
-          log_w[p] =
-              (norm_w[p] > 0.0) ? log(norm_w[p] * (double)P) : -INFINITY;
-        }
-      }
+        return -1;
     }
-  }
-  return total_ll;
-}
-
-static void trace_pf_slice(
-    const cr_pf_spec_t *sp,
-    int32_t p_lo,
-    int32_t p_hi,
-    const double *inf_buf,
-    const double *lrt_all,
-    const int32_t *anc_mat,
-    double *rt_out,
-    double *inf_out,
-    double *rep_out
-) {
-  const int32_t S = sp->S;
-  const int32_t T = sp->T;
-  const int32_t P = sp->P;
-  const int32_t L_d = sp->L_delay;
-  const int32_t tail_len = sp->n_delay_tail;
-  const size_t ib_stride = (size_t)S * (size_t)(tail_len + T);
-
-  for (int32_t p = p_lo; p < p_hi; ++p) {
-    const double *ib_p = inf_buf + (size_t)p * ib_stride;
-    int32_t idx = p;
-    for (int32_t t = T - 1; t >= 0; --t) {
-      idx = anc_mat[idx + P * t];
-      int32_t slot = tail_len + t;
-      for (int32_t k = 0; k < S; ++k) {
-        size_t pos = (size_t)k + (size_t)S * ((size_t)t + (size_t)T * p);
-        rt_out[pos] = exp(lrt_all[k + S * (t + T * idx)]);
-        inf_out[pos] = ib_p[k + S * slot];
-        double mu = 0.0;
-        int32_t d_max = (L_d - 1 < slot) ? (L_d - 1) : slot;
-        for (int32_t d = 0; d <= d_max; ++d) {
-          mu += sp->delay_w[k + S * d] * ib_p[k + S * (slot - d)];
-        }
-        rep_out[pos] = sp->rho[k] * mu;
-      }
+    Py_ssize_t n_elems = v->len / 4;
+    if (n_elems < min_elems) {
+        PyErr_Format(
+            PyExc_ValueError,
+            "Buffer too small: got %zd int32 elements, need %zd",
+            n_elems,
+            min_elems
+        );
+        return -1;
     }
-  }
-}
-
-static int build_nowcast_draws(
-    cr_rng_t *rng,
-    const cr_pf_spec_t *sp,
-    const double *disp_per_p,
-    int32_t n_nowcast_draws,
-    const double *inf_buf,
-    double *nc_out
-) {
-  const int32_t S = sp->S;
-  const int32_t T = sp->T;
-  const int32_t P = sp->P;
-  const int32_t L_d = sp->L_delay;
-  const int32_t tail_len = sp->n_delay_tail;
-  const int32_t tot_len = tail_len + T;
-  if (n_nowcast_draws <= 0 || T <= 0 || nc_out == NULL) {
+    *out_ptr = (const int32_t *)v->buf;
     return 0;
-  }
-  const size_t ib_stride = (size_t)S * (size_t)tot_len;
-  int32_t D = (n_nowcast_draws < P) ? n_nowcast_draws : P;
-  double *tri_exp = (double *)malloc(
-      (size_t)S * (size_t)L_d * (size_t)tot_len * sizeof(double)
-  );
-  if (tri_exp == NULL) {
-    return -1;
-  }
-  cr_kernel_t k_del = {CR_KERNEL_FIXED, L_d, 0, 1, sp->delay_w};
-  cr_param_t p_rho = cr_param_per_stratum(sp->rho);
-  int32_t full_stop = tot_len + L_d - 1;
+}
 
-  for (int32_t m = 0; m < D; ++m) {
-    int32_t p = (int32_t)((double)m * (double)P / (double)D);
-    double disp_p = disp_per_p[p];
-    const double *ib_p = inf_buf + (size_t)p * ib_stride;
-    int32_t st = sp->contributions(
-        tri_exp, ib_p, tot_len, &k_del, &p_rho, NULL, 0,
-        1, full_stop, S, 1
-    );
-    if (st != CR_OK) {
-      free(tri_exp);
-      return -2;
+static int check_api_ready(void) {
+    if (!g_api.ready) {
+        PyErr_SetString(
+            PyExc_RuntimeError,
+            "libcomposablerecurrences API not initialized; call get_lib() first"
+        );
+        return -1;
     }
-    for (int32_t t = 0; t < T; ++t) {
-      int32_t s_col = tail_len + t;
-      for (int32_t k = 0; k < S; ++k) {
-        double tot_ks = 0.0;
-        for (int32_t d = 0; d < L_d; ++d) {
-          size_t tidx =
-              (size_t)k + (size_t)S * ((size_t)d + (size_t)L_d * s_col);
-          double mu_cell = tri_exp[tidx];
-          if (sp->obs_mode == 1 && (s_col + d < tot_len)) {
-            double y_obs = sp->obs_tri[tidx];
-            if (isfinite(y_obs)) {
-              tot_ks += y_obs;
-            } else {
-              tot_ks += obs_draw(rng, mu_cell, disp_p);
-            }
-          } else {
-            tot_ks += obs_draw(rng, mu_cell, disp_p);
-          }
+    return 0;
+}
+
+static int check_cr_status(int32_t st, const char *where) {
+    if (st == CR_OK) {
+        return 0;
+    }
+    const char *msg = "unknown status";
+    if (st == CR_ERR_NULL_PTR) {
+        msg = "unexpected null pointer (CR_ERR_NULL_PTR)";
+    } else if (st == CR_ERR_INVALID_DIM) {
+        msg = "invalid dimension or time range (CR_ERR_INVALID_DIM)";
+    } else if (st == CR_ERR_INVALID_ARG) {
+        msg = "invalid argument or option (CR_ERR_INVALID_ARG)";
+    } else if (st == CR_ERR_RUNTIME) {
+        msg = "runtime evaluation failure (CR_ERR_RUNTIME)";
+    }
+    PyErr_Format(PyExc_RuntimeError, "%s failed: %s", where, msg);
+    return -1;
+}
+
+static void *lookup_ptr(PyObject *dict, const char *name) {
+    PyObject *val = PyDict_GetItemString(dict, name);
+    if (val == NULL) {
+        PyErr_Format(PyExc_KeyError, "Missing API pointer for '%s'", name);
+        return NULL;
+    }
+    void *ptr = PyLong_AsVoidPtr(val);
+    if (ptr == NULL && !PyErr_Occurred()) {
+        PyErr_Format(PyExc_ValueError, "Null API pointer for '%s'", name);
+        return NULL;
+    }
+    return ptr;
+}
+
+static PyObject *py_init_api(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (nargs != 1 || !PyDict_Check(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "init_api(ptr_dict) expects one dict");
+        return NULL;
+    }
+    PyObject *d = args[0];
+    void *p0 = lookup_ptr(d, "cr_compose_delays");
+    void *p1 = p0 ? lookup_ptr(d, "cr_smc_run") : NULL;
+    void *p2 = p1 ? lookup_ptr(d, "cr_smc2_run") : NULL;
+    void *p3 = p2 ? lookup_ptr(d, "cr_recurrence_simple") : NULL;
+    void *p4 = p3 ? lookup_ptr(d, "cr_recurrence_depletion") : NULL;
+    void *p5 = p4 ? lookup_ptr(d, "cr_convolve") : NULL;
+    void *p6 = p5 ? lookup_ptr(d, "cr_contributions") : NULL;
+    void *p7 = p6 ? lookup_ptr(d, "cr_recurrence_step_particles") : NULL;
+    if (p7 == NULL) {
+        return NULL;
+    }
+    g_api.compose_delays = (cr_compose_delays_fn)p0;
+    g_api.smc_run = (cr_smc_run_fn)p1;
+    g_api.smc2_run = (cr_smc2_run_fn)p2;
+    g_api.recurrence_simple = (cr_recurrence_simple_fn)p3;
+    g_api.recurrence_depletion = (cr_recurrence_depletion_fn)p4;
+    g_api.convolve = (cr_convolve_fn)p5;
+    g_api.contributions = (cr_contributions_fn)p6;
+    g_api.step_particles = (cr_step_particles_fn)p7;
+    g_api.ready = 1;
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_compose_delays(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (check_api_ready() != 0) {
+        return NULL;
+    }
+    if (nargs != 5) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "compose_delays(out, delays, lens, n_delays, n_strata) takes 5 args"
+        );
+        return NULL;
+    }
+    int32_t n_delays = (int32_t)PyLong_AsLong(args[3]);
+    int32_t n_strata = (int32_t)PyLong_AsLong(args[4]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (n_delays < 1 || n_strata < 1) {
+        PyErr_SetString(PyExc_ValueError, "n_delays and n_strata must be >= 1");
+        return NULL;
+    }
+    buf_pool_t pool;
+    pool.count = 0;
+    const int32_t *lens = NULL;
+    if (pool_get_i32(&pool, args[2], (Py_ssize_t)n_delays, &lens) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    Py_ssize_t tot_in = 0;
+    for (int32_t i = 0; i < n_delays; ++i) {
+        if (lens[i] < 1) {
+            pool_release(&pool);
+            PyErr_SetString(PyExc_ValueError, "Each delay length must be >= 1");
+            return NULL;
         }
-        nc_out[k + S * (t + T * m)] = tot_ks;
-      }
+        tot_in += (Py_ssize_t)lens[i];
     }
-  }
-  free(tri_exp);
-  return 0;
-}
-
-static double prior_logpdf(
-    const double *th, const double *lo, const double *hi
-) {
-  for (int i = 0; i < 4; ++i) {
-    if (th[i] < lo[i] || th[i] > hi[i]) {
-      return -INFINITY;
+    Py_ssize_t out_len = tot_in - (Py_ssize_t)n_delays + 1;
+    double *out_ptr = NULL;
+    double *delays_ptr = NULL;
+    if (pool_get_f64(
+            &pool, args[0], 1, 1, (Py_ssize_t)n_strata * out_len, &out_ptr, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, args[1], 0, 1, (Py_ssize_t)n_strata * tot_in, &delays_ptr,
+            NULL
+        ) != 0) {
+        pool_release(&pool);
+        return NULL;
     }
-  }
-  return 0.0;
-}
-
-/* Python wrapper: run_smc(ptrs, structs, dims, arrays, scalars) -> log_lik.
-   All output buffers are allocated in Python as Fortran-order NumPy arrays and
-   written in place via PyBUF_WRITABLE views so zero copies occur. */
-typedef struct {
-  Py_buffer view;
-  int active;
-} py_buf_t;
-
-static int get_opt_buf(PyObject *obj, int writable, py_buf_t *out) {
-  out->active = 0;
-  if (obj == Py_None) {
-    return 0;
-  }
-  int flags = PyBUF_F_CONTIGUOUS | PyBUF_FORMAT;
-  if (writable) {
-    flags |= PyBUF_WRITABLE;
-  }
-  if (PyObject_GetBuffer(obj, &out->view, flags) != 0) {
-    return -1;
-  }
-  if (out->view.itemsize != (Py_ssize_t)sizeof(double) ||
-      (out->view.format != NULL && strcmp(out->view.format, "d") != 0)) {
-    PyBuffer_Release(&out->view);
-    PyErr_SetString(PyExc_TypeError, "Expected float64 buffer");
-    return -1;
-  }
-  out->active = 1;
-  return 0;
-}
-
-static int check_req_buf(
-    const py_buf_t *b, size_t min_elems, const char *name
-) {
-  if (!b->active) {
-    PyErr_Format(PyExc_ValueError, "Missing required buffer: %s", name);
-    return -1;
-  }
-  if ((size_t)b->view.len < min_elems * sizeof(double)) {
-    PyErr_Format(
-        PyExc_ValueError,
-        "Buffer %s too small (%zd bytes, need %zu doubles)",
-        name, b->view.len, min_elems
-    );
-    return -1;
-  }
-  return 0;
-}
-
-static int check_opt_len(
-    const py_buf_t *b, size_t min_elems, const char *name
-) {
-  if (!b->active) {
-    return 0;
-  }
-  if ((size_t)b->view.len < min_elems * sizeof(double)) {
-    PyErr_Format(
-        PyExc_ValueError,
-        "Buffer %s too small (%zd bytes, need %zu doubles)",
-        name, b->view.len, min_elems
-    );
-    return -1;
-  }
-  return 0;
-}
-
-static void rel_buf(py_buf_t *b) {
-  if (b->active) {
-    PyBuffer_Release(&b->view);
-    b->active = 0;
-  }
-}
-
-typedef struct {
-  double *state_cur;
-  double *state_tmp;
-  double *lrt_cur;
-  double *lrt_tmp;
-  double *rt_step;
-  double *y_step;
-  double *inf_buf;
-  double *inf_tmp;
-  double *log_w;
-  double *norm_w;
-  int32_t *anc_step;
-  int32_t *anc_mat;
-  double *lrt_all;
-  double *ess_vec;
-  double *disp_per_p;
-} pf_work_t;
-
-static void free_pf_work(pf_work_t *w) {
-  free(w->state_cur);
-  free(w->state_tmp);
-  free(w->lrt_cur);
-  free(w->lrt_tmp);
-  free(w->rt_step);
-  free(w->y_step);
-  free(w->inf_buf);
-  free(w->inf_tmp);
-  free(w->log_w);
-  free(w->norm_w);
-  free(w->anc_step);
-  free(w->anc_mat);
-  free(w->lrt_all);
-  free(w->ess_vec);
-  free(w->disp_per_p);
-  memset(w, 0, sizeof(*w));
-}
-
-static int alloc_pf_work(
-    const cr_pf_spec_t *sp, int need_trace, pf_work_t *w
-) {
-  memset(w, 0, sizeof(*w));
-  size_t st_n = (size_t)sp->state_len * (size_t)sp->P;
-  size_t sp_n = (size_t)sp->S * (size_t)sp->P;
-  size_t tot_len = (size_t)(sp->n_delay_tail + sp->T);
-  size_t ib_n = (size_t)sp->S * tot_len * (size_t)sp->P;
-  size_t st_nz = st_n > 0 ? st_n : 1;
-  size_t ib_nz = ib_n > 0 ? ib_n : 1;
-
-  w->state_cur = (double *)calloc(st_nz, sizeof(double));
-  w->state_tmp = (double *)calloc(st_nz, sizeof(double));
-  w->lrt_cur = (double *)calloc(sp_n > 0 ? sp_n : 1, sizeof(double));
-  w->lrt_tmp = (double *)calloc(sp_n > 0 ? sp_n : 1, sizeof(double));
-  w->rt_step = (double *)calloc(sp_n > 0 ? sp_n : 1, sizeof(double));
-  w->y_step = (double *)calloc(sp_n > 0 ? sp_n : 1, sizeof(double));
-  w->inf_buf = (double *)calloc(ib_nz, sizeof(double));
-  w->inf_tmp = (double *)calloc(ib_nz, sizeof(double));
-  w->log_w = (double *)calloc((size_t)sp->P, sizeof(double));
-  w->norm_w = (double *)calloc((size_t)sp->P, sizeof(double));
-  w->anc_step = (int32_t *)calloc((size_t)sp->P, sizeof(int32_t));
-  w->disp_per_p = (double *)calloc((size_t)sp->P, sizeof(double));
-  if (need_trace) {
-    size_t pt = (size_t)sp->P * (size_t)sp->T;
-    size_t stp = (size_t)sp->S * (size_t)sp->T * (size_t)sp->P;
-    w->anc_mat = (int32_t *)calloc(pt > 0 ? pt : 1, sizeof(int32_t));
-    w->lrt_all = (double *)calloc(stp > 0 ? stp : 1, sizeof(double));
-    w->ess_vec = (double *)calloc(sp->T > 0 ? (size_t)sp->T : 1, sizeof(double));
-  }
-  if (!w->state_cur || !w->state_tmp || !w->lrt_cur || !w->lrt_tmp ||
-      !w->rt_step || !w->y_step || !w->inf_buf || !w->inf_tmp || !w->log_w ||
-      !w->norm_w || !w->anc_step || !w->disp_per_p ||
-      (need_trace && (!w->anc_mat || !w->lrt_all || !w->ess_vec))) {
-    free_pf_work(w);
-    PyErr_NoMemory();
-    return -1;
-  }
-  return 0;
-}
-
-static void pack_terminal(
-    const cr_pf_spec_t *sp,
-    const double *state_cur,
-    const double *lrt_cur,
-    const double *inf_buf,
-    const double *ess_vec,
-    double *ess_out,
-    double *state_out,
-    double *lrt_out,
-    double *dtail_out
-) {
-  const int32_t S = sp->S;
-  const int32_t T = sp->T;
-  const int32_t P = sp->P;
-  const int32_t L_d = sp->L_delay;
-  const int32_t tot_len = sp->n_delay_tail + T;
-  const size_t ib_stride = (size_t)S * (size_t)tot_len;
-  int32_t keep_tail = (L_d - 1 < tot_len) ? (L_d - 1) : tot_len;
-
-  if (ess_out != NULL && ess_vec != NULL && T > 0) {
-    memcpy(ess_out, ess_vec, (size_t)T * sizeof(double));
-  }
-  if (state_out != NULL && sp->state_len > 0) {
-    memcpy(
-        state_out, state_cur,
-        (size_t)sp->state_len * (size_t)P * sizeof(double)
-    );
-  }
-  if (lrt_out != NULL) {
-    memcpy(lrt_out, lrt_cur, (size_t)S * (size_t)P * sizeof(double));
-  }
-  if (dtail_out != NULL && keep_tail > 0) {
-    int32_t off = tot_len - keep_tail;
-    for (int32_t p = 0; p < P; ++p) {
-      memcpy(
-          dtail_out + (size_t)p * (size_t)S * (size_t)keep_tail,
-          inf_buf + (size_t)p * ib_stride + (size_t)off * (size_t)S,
-          (size_t)S * (size_t)keep_tail * sizeof(double)
-      );
+    int32_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_api.compose_delays(out_ptr, delays_ptr, lens, n_delays, n_strata);
+    Py_END_ALLOW_THREADS
+    pool_release(&pool);
+    if (check_cr_status(st, "cr_compose_delays") != 0) {
+        return NULL;
     }
-  }
+    Py_RETURN_NONE;
 }
 
-static int parse_pf_common(
-    PyObject *fn_ptrs,
+static PyObject *py_recurrence_simple(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (check_api_ready() != 0) {
+        return NULL;
+    }
+    if (nargs != 9) {
+        PyErr_SetString(PyExc_TypeError, "recurrence_simple takes 9 arguments");
+        return NULL;
+    }
+    int32_t n_hist = (int32_t)PyLong_AsLong(args[6]);
+    int32_t n_strata = (int32_t)PyLong_AsLong(args[7]);
+    int32_t n_times = (int32_t)PyLong_AsLong(args[8]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (n_strata < 1 || n_times < 1 || n_hist < 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid recurrence_simple dims");
+        return NULL;
+    }
+    Py_ssize_t st_len = (Py_ssize_t)n_strata * (Py_ssize_t)n_times;
+    buf_pool_t pool;
+    pool.count = 0;
+    double *out = NULL, *gi = NULL, *coup = NULL, *rt = NULL;
+    double *add = NULL, *hist = NULL;
+    Py_ssize_t n_lags = 0;
+    if (pool_get_f64(&pool, args[0], 1, 1, st_len, &out, NULL) != 0 ||
+        pool_get_f64(&pool, args[1], 0, 1, 1, &gi, &n_lags) != 0 ||
+        pool_get_f64(
+            &pool, args[2], 0, 0, (Py_ssize_t)n_strata * n_strata, &coup, NULL
+        ) != 0 ||
+        pool_get_f64(&pool, args[3], 0, 1, st_len, &rt, NULL) != 0 ||
+        pool_get_f64(&pool, args[4], 0, 0, st_len, &add, NULL) != 0 ||
+        pool_get_f64(
+            &pool, args[5], 0, 0, (Py_ssize_t)n_strata * n_hist, &hist, NULL
+        ) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    int32_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_api.recurrence_simple(
+        out, gi, (int32_t)n_lags, coup, rt, add, hist, n_hist, n_strata, n_times
+    );
+    Py_END_ALLOW_THREADS
+    pool_release(&pool);
+    if (check_cr_status(st, "cr_recurrence_simple") != 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_recurrence_depletion(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (check_api_ready() != 0) {
+        return NULL;
+    }
+    if (nargs != 14) {
+        PyErr_SetString(
+            PyExc_TypeError, "recurrence_depletion takes 14 arguments"
+        );
+        return NULL;
+    }
+    int32_t pop_ps = (int32_t)PyLong_AsLong(args[5]);
+    int32_t draw_form = (int32_t)PyLong_AsLong(args[6]);
+    double form_param = PyFloat_AsDouble(args[7]);
+    int32_t n_hist = (int32_t)PyLong_AsLong(args[11]);
+    int32_t n_strata = (int32_t)PyLong_AsLong(args[12]);
+    int32_t n_times = (int32_t)PyLong_AsLong(args[13]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (n_strata < 1 || n_times < 1 || n_hist < 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid recurrence_depletion dims");
+        return NULL;
+    }
+    Py_ssize_t st_len = (Py_ssize_t)n_strata * (Py_ssize_t)n_times;
+    buf_pool_t pool;
+    pool.count = 0;
+    double *out = NULL, *fpool = NULL, *gi = NULL, *coup = NULL, *pop = NULL;
+    double *rt = NULL, *add = NULL, *hist = NULL;
+    Py_ssize_t n_lags = 0;
+    if (pool_get_f64(&pool, args[0], 1, 1, st_len, &out, NULL) != 0 ||
+        pool_get_f64(&pool, args[1], 1, 0, n_strata, &fpool, NULL) != 0 ||
+        pool_get_f64(&pool, args[2], 0, 1, 1, &gi, &n_lags) != 0 ||
+        pool_get_f64(
+            &pool, args[3], 0, 0, (Py_ssize_t)n_strata * n_strata, &coup, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, args[4], 0, 1, pop_ps ? n_strata : 1, &pop, NULL
+        ) != 0 ||
+        pool_get_f64(&pool, args[8], 0, 1, st_len, &rt, NULL) != 0 ||
+        pool_get_f64(&pool, args[9], 0, 0, st_len, &add, NULL) != 0 ||
+        pool_get_f64(
+            &pool, args[10], 0, 0, (Py_ssize_t)n_strata * n_hist, &hist, NULL
+        ) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    int32_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_api.recurrence_depletion(
+        out, fpool, gi, (int32_t)n_lags, coup, pop, pop_ps, draw_form,
+        form_param, rt, add, hist, n_hist, n_strata, n_times
+    );
+    Py_END_ALLOW_THREADS
+    pool_release(&pool);
+    if (check_cr_status(st, "cr_recurrence_depletion") != 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_convolve_fixed(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (check_api_ready() != 0) {
+        return NULL;
+    }
+    if (nargs != 11) {
+        PyErr_SetString(PyExc_TypeError, "convolve_fixed takes 11 arguments");
+        return NULL;
+    }
+    int32_t per_stratum = (int32_t)PyLong_AsLong(args[3]);
+    double gain_scalar = PyFloat_AsDouble(args[4]);
+    int32_t n_hist = (int32_t)PyLong_AsLong(args[6]);
+    int32_t start_time = (int32_t)PyLong_AsLong(args[7]);
+    int32_t n_strata = (int32_t)PyLong_AsLong(args[8]);
+    int32_t n_times = (int32_t)PyLong_AsLong(args[9]);
+    int32_t transpose = (int32_t)PyLong_AsLong(args[10]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (n_strata < 1 || n_times < 1 || start_time < 1 || n_hist < 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid convolve_fixed dimensions");
+        return NULL;
+    }
+    buf_pool_t pool;
+    pool.count = 0;
+    double *out = NULL, *inp = NULL, *k_data = NULL, *hist = NULL;
+    Py_ssize_t k_elems = 0;
+    Py_ssize_t in_min = (Py_ssize_t)n_strata * (start_time + n_times - 1);
+    if (pool_get_f64(
+            &pool, args[0], 1, 1, (Py_ssize_t)n_strata * n_times, &out, NULL
+        ) != 0 ||
+        pool_get_f64(&pool, args[1], 0, 1, in_min, &inp, NULL) != 0 ||
+        pool_get_f64(&pool, args[2], 0, 1, 1, &k_data, &k_elems) != 0 ||
+        pool_get_f64(
+            &pool, args[5], 0, 0, (Py_ssize_t)n_strata * n_hist, &hist, NULL
+        ) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    int32_t n_lags = per_stratum ? (int32_t)(k_elems / n_strata) : (int32_t)k_elems;
+    cr_kernel_t kd = {CR_KERNEL_FIXED, n_lags, 0, per_stratum ? 1 : 0, k_data};
+    cr_param_t gp = {CR_PARAM_SCALAR, 0, gain_scalar, NULL};
+    int32_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_api.convolve(
+        out, inp, &kd, &gp, hist, n_hist, start_time, n_strata, n_times, transpose
+    );
+    Py_END_ALLOW_THREADS
+    pool_release(&pool);
+    if (check_cr_status(st, "cr_convolve") != 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_contributions_fixed(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (check_api_ready() != 0) {
+        return NULL;
+    }
+    if (nargs != 12) {
+        PyErr_SetString(
+            PyExc_TypeError, "contributions_fixed takes 12 arguments"
+        );
+        return NULL;
+    }
+    int32_t n_in = (int32_t)PyLong_AsLong(args[2]);
+    int32_t per_stratum = (int32_t)PyLong_AsLong(args[4]);
+    double gain_scalar = PyFloat_AsDouble(args[5]);
+    int32_t n_hist = (int32_t)PyLong_AsLong(args[7]);
+    int32_t start_time = (int32_t)PyLong_AsLong(args[8]);
+    int32_t stop_time = (int32_t)PyLong_AsLong(args[9]);
+    int32_t n_strata = (int32_t)PyLong_AsLong(args[10]);
+    int32_t primary_ix = (int32_t)PyLong_AsLong(args[11]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    int32_t ncols = primary_ix
+        ? ((stop_time < n_in ? stop_time : n_in) - start_time + 1)
+        : (stop_time - start_time + 1);
+    if (n_strata < 1 || n_in < 1 || start_time < 1 || ncols < 1 || n_hist < 0) {
+        PyErr_SetString(
+            PyExc_ValueError, "Invalid contributions_fixed dimensions"
+        );
+        return NULL;
+    }
+    buf_pool_t pool;
+    pool.count = 0;
+    double *out = NULL, *inp = NULL, *k_data = NULL, *hist = NULL;
+    Py_ssize_t k_elems = 0;
+    if (pool_get_f64(&pool, args[3], 0, 1, 1, &k_data, &k_elems) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    int32_t n_lags = per_stratum ? (int32_t)(k_elems / n_strata) : (int32_t)k_elems;
+    Py_ssize_t out_min = (Py_ssize_t)n_strata * n_lags * ncols;
+    if (pool_get_f64(&pool, args[0], 1, 1, out_min, &out, NULL) != 0 ||
+        pool_get_f64(
+            &pool, args[1], 0, 1, (Py_ssize_t)n_strata * n_in, &inp, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, args[6], 0, 0, (Py_ssize_t)n_strata * n_hist, &hist, NULL
+        ) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    cr_kernel_t kd = {CR_KERNEL_FIXED, n_lags, 0, per_stratum ? 1 : 0, k_data};
+    cr_param_t gp = {CR_PARAM_SCALAR, 0, gain_scalar, NULL};
+    int32_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_api.contributions(
+        out, inp, n_in, &kd, &gp, hist, n_hist, start_time, stop_time,
+        n_strata, primary_ix
+    );
+    Py_END_ALLOW_THREADS
+    pool_release(&pool);
+    if (check_cr_status(st, "cr_contributions") != 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_step_particles(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (check_api_ready() != 0) {
+        return NULL;
+    }
+    if (nargs != 18) {
+        PyErr_SetString(PyExc_TypeError, "step_particles takes 18 arguments");
+        return NULL;
+    }
+    const cr_kernel_t *k_ptr = (const cr_kernel_t *)PyLong_AsVoidPtr(args[0]);
+    const cr_coupling_t *c_ptr = (const cr_coupling_t *)PyLong_AsVoidPtr(args[1]);
+    const cr_modifier_t *m_ptr = (const cr_modifier_t *)PyLong_AsVoidPtr(args[2]);
+    int32_t n_mods = (int32_t)PyLong_AsLong(args[3]);
+    const cr_param_t *g_ptr = (const cr_param_t *)PyLong_AsVoidPtr(args[4]);
+    const cr_param_t *a_ptr = (const cr_param_t *)PyLong_AsVoidPtr(args[5]);
+    int32_t n_hist = (int32_t)PyLong_AsLong(args[11]);
+    int32_t hist_pp = (int32_t)PyLong_AsLong(args[12]);
+    int32_t start_time = (int32_t)PyLong_AsLong(args[14]);
+    int32_t n_strata = (int32_t)PyLong_AsLong(args[15]);
+    int32_t n_times = (int32_t)PyLong_AsLong(args[16]);
+    int32_t n_parts = (int32_t)PyLong_AsLong(args[17]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (n_strata < 1 || n_times < 1 || n_parts < 1 || n_hist < 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid step_particles dimensions");
+        return NULL;
+    }
+    Py_ssize_t stp = (Py_ssize_t)n_strata * n_times * n_parts;
+    Py_ssize_t h_min = hist_pp
+        ? (Py_ssize_t)n_strata * n_hist * n_parts
+        : (Py_ssize_t)n_strata * n_hist;
+    buf_pool_t pool;
+    pool.count = 0;
+    double *out = NULL, *st_out = NULL, *pr_out = NULL, *tr_out = NULL;
+    double *hist = NULL, *st_in = NULL;
+    if (pool_get_f64(&pool, args[6], 1, 1, stp, &out, NULL) != 0 ||
+        pool_get_f64(&pool, args[7], 1, 0, 1, &st_out, NULL) != 0 ||
+        pool_get_f64(&pool, args[8], 1, 0, stp, &pr_out, NULL) != 0 ||
+        pool_get_f64(&pool, args[9], 1, 0, 1, &tr_out, NULL) != 0 ||
+        pool_get_f64(&pool, args[10], 0, 0, h_min, &hist, NULL) != 0 ||
+        pool_get_f64(&pool, args[13], 0, 0, 1, &st_in, NULL) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    int32_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_api.step_particles(
+        out, st_out, pr_out, tr_out, k_ptr, c_ptr, n_mods, m_ptr, g_ptr,
+        a_ptr, hist, n_hist, hist_pp, st_in, start_time, n_strata, n_times,
+        n_parts
+    );
+    Py_END_ALLOW_THREADS
+    pool_release(&pool);
+    if (check_cr_status(st, "cr_recurrence_step_particles") != 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static int parse_smc_spec(
+    buf_pool_t *pool,
     PyObject *spec_ints,
+    PyObject *pf_params,
     PyObject *in_bufs,
-    cr_pf_spec_t *sp,
-    int *n_nc_out,
-    uint64_t *seed_out,
-    py_buf_t bufs[10]
+    PyObject *out_bufs,
+    int32_t p_cap,
+    cr_smc_spec_t *spec,
+    cr_smc_out_t *out
 ) {
-  unsigned long long fn_sz, fn_st, fn_ct;
-  unsigned long long k_addr, c_addr, m_addr, seed_ull;
-  int32_t n_mods, S, T, P, L_d, start_time, n_init_hist, n_delay_tail;
-  int obs_mode, n_nc;
-
-  memset(sp, 0, sizeof(*sp));
-  for (int i = 0; i < 10; ++i) {
-    bufs[i].active = 0;
-  }
-  if (!PyArg_ParseTuple(fn_ptrs, "KKK", &fn_sz, &fn_st, &fn_ct)) {
-    return -1;
-  }
-  if (fn_sz == 0 || fn_st == 0 || fn_ct == 0) {
-    PyErr_SetString(PyExc_ValueError, "Function pointers must be non-null");
-    return -1;
-  }
-  if (!PyArg_ParseTuple(
-          spec_ints,
-          "KKKiiiiiiiiiiK",
-          &k_addr, &c_addr, &m_addr,
-          &n_mods, &S, &T, &P, &L_d, &start_time, &n_init_hist,
-          &n_delay_tail, &obs_mode, &n_nc, &seed_ull
-      )) {
-    return -1;
-  }
-  if (k_addr == 0 || c_addr == 0) {
-    PyErr_SetString(PyExc_ValueError, "Kernel and coupling addresses required");
-    return -1;
-  }
-  if (S < 1 || T < 1 || P < 1 || L_d < 1 || start_time < 1 || n_init_hist < 0 ||
-      n_delay_tail < 0 || n_mods < 0 || n_nc < 0 ||
-      (obs_mode != 0 && obs_mode != 1)) {
-    PyErr_SetString(PyExc_ValueError, "Invalid integer dimensions in spec");
-    return -1;
-  }
-  if (n_mods > 0 && m_addr == 0) {
-    PyErr_SetString(PyExc_ValueError, "Modifiers pointer null for n_mods > 0");
-    return -1;
-  }
-  sp->sizes = (cr_sizes_fn)(uintptr_t)fn_sz;
-  sp->step_particles = (cr_step_particles_fn)(uintptr_t)fn_st;
-  sp->contributions = (cr_contributions_fn)(uintptr_t)fn_ct;
-  sp->gi_kernel = *(const cr_kernel_t *)(uintptr_t)k_addr;
-  sp->coupling = *(const cr_coupling_t *)(uintptr_t)c_addr;
-  sp->mods = (m_addr != 0) ? (const cr_modifier_t *)(uintptr_t)m_addr : NULL;
-  sp->n_mods = n_mods;
-  sp->S = S;
-  sp->T = T;
-  sp->P = P;
-  sp->L_delay = L_d;
-  sp->start_time = start_time;
-  sp->n_init_hist = n_init_hist;
-  sp->n_delay_tail = n_delay_tail;
-  sp->obs_mode = obs_mode;
-
-  if (!PyTuple_Check(in_bufs) || PyTuple_Size(in_bufs) != 10) {
-    PyErr_SetString(PyExc_ValueError, "in_bufs must be a 10-tuple");
-    return -1;
-  }
-  for (int i = 0; i < 10; ++i) {
-    if (get_opt_buf(PyTuple_GET_ITEM(in_bufs, i), 0, &bufs[i]) != 0) {
-      for (int j = 0; j < i; ++j) {
-        rel_buf(&bufs[j]);
-      }
-      return -1;
+    if (!PyTuple_Check(spec_ints) || PyTuple_GET_SIZE(spec_ints) != 20 ||
+        !PyTuple_Check(pf_params) || PyTuple_GET_SIZE(pf_params) != 5 ||
+        !PyTuple_Check(in_bufs) || PyTuple_GET_SIZE(in_bufs) != 14 ||
+        !PyTuple_Check(out_bufs) || PyTuple_GET_SIZE(out_bufs) < 8) {
+        PyErr_SetString(PyExc_TypeError, "Malformed SMC argument tuples");
+        return -1;
     }
-  }
-  int32_t tr_rows = 0;
-  int32_t st = sp->sizes(
-      &sp->state_len, &tr_rows, &sp->gi_kernel, sp->n_mods, sp->mods, sp->S
-  );
-  if (st != CR_OK) {
-    for (int i = 0; i < 10; ++i) rel_buf(&bufs[i]);
-    PyErr_Format(
-        PyExc_RuntimeError, "cr_recurrence_sizes failed with code %d", (int)st
-    );
-    return -1;
-  }
-  int bad = 0;
-  if (obs_mode == 0) {
-    bad |= check_req_buf(&bufs[0], (size_t)S * (size_t)T, "obs_cases");
-  } else {
-    bad |= check_req_buf(
-        &bufs[1], (size_t)S * (size_t)L_d * (size_t)(n_delay_tail + T),
-        "obs_tri"
-    );
-  }
-  bad |= check_req_buf(&bufs[2], (size_t)S * (size_t)L_d, "delay_w");
-  bad |= check_req_buf(&bufs[3], (size_t)S, "rho");
-  bad |= check_opt_len(
-      &bufs[4], (size_t)S * (size_t)(start_time + T - 1), "imports"
-  );
-  if (n_init_hist > 0) {
-    bad |= check_req_buf(
-        &bufs[5], (size_t)S * (size_t)n_init_hist, "init_hist"
-    );
-  }
-  if (sp->state_len > 0) {
-    bad |= check_opt_len(
-        &bufs[6], (size_t)sp->state_len * (size_t)P, "init_state"
-    );
-  }
-  bad |= check_opt_len(&bufs[7], (size_t)S * (size_t)P, "init_lrt");
-  if (n_delay_tail > 0) {
-    bad |= check_opt_len(
-        &bufs[8], (size_t)S * (size_t)n_delay_tail * (size_t)P, "init_dtail"
-    );
-  }
-  bad |= check_req_buf(&bufs[9], (size_t)S, "mu_log_r");
-  if (bad != 0) {
-    for (int i = 0; i < 10; ++i) rel_buf(&bufs[i]);
-    return -1;
-  }
+    memset(spec, 0, sizeof(*spec));
+    memset(out, 0, sizeof(*out));
 
-  sp->obs_cases = bufs[0].active ? (const double *)bufs[0].view.buf : NULL;
-  sp->obs_tri = bufs[1].active ? (const double *)bufs[1].view.buf : NULL;
-  sp->delay_w = (const double *)bufs[2].view.buf;
-  sp->rho = (const double *)bufs[3].view.buf;
-  sp->imports = bufs[4].active ? (const double *)bufs[4].view.buf : NULL;
-  sp->init_hist = bufs[5].active ? (const double *)bufs[5].view.buf : NULL;
-  sp->init_state = bufs[6].active ? (const double *)bufs[6].view.buf : NULL;
-  sp->init_lrt = bufs[7].active ? (const double *)bufs[7].view.buf : NULL;
-  sp->init_dtail = bufs[8].active ? (const double *)bufs[8].view.buf : NULL;
-  sp->mu_log_r = (const double *)bufs[9].view.buf;
+    spec->gi_kernel = (const cr_kernel_t *)PyLong_AsVoidPtr(
+        PyTuple_GET_ITEM(spec_ints, 0)
+    );
+    spec->coupling = (const cr_coupling_t *)PyLong_AsVoidPtr(
+        PyTuple_GET_ITEM(spec_ints, 1)
+    );
+    spec->modifiers = (const cr_modifier_t *)PyLong_AsVoidPtr(
+        PyTuple_GET_ITEM(spec_ints, 2)
+    );
+    spec->n_modifiers = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 3));
+    spec->state_len = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 4));
+    spec->n_strata = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 5));
+    spec->n_times = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 6));
+    spec->n_particles = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 7));
+    spec->n_pre_delay = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 8));
+    spec->n_delay = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 9));
+    spec->n_trunc = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 10));
+    spec->start_time = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 11));
+    spec->n_init_hist = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 12));
+    spec->n_delay_tail = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 13));
+    spec->obs_mode = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 14));
+    spec->ar_order = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 15));
+    spec->dow_len = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 16));
+    spec->start_dow = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 17));
+    spec->n_nowcast = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 18));
+    spec->seed = (uint64_t)PyLong_AsUnsignedLongLong(
+        PyTuple_GET_ITEM(spec_ints, 19)
+    );
 
-  *n_nc_out = n_nc;
-  *seed_out = (uint64_t)seed_ull;
-  return 0;
+    spec->sigma_global = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 0));
+    spec->sigma_local = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 1));
+    spec->dispersion = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 2));
+    spec->init_sd = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 3));
+    spec->ess_thresh = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 4));
+    if (PyErr_Occurred()) {
+        return -1;
+    }
+
+    int32_t S = spec->n_strata;
+    int32_t T = spec->n_times;
+    int32_t P = spec->n_particles;
+    int32_t cap = p_cap > 0 ? p_cap : P;
+    if (S < 1 || T < 1 || P < 1 || cap < P || spec->ar_order < 1 ||
+        spec->n_delay < 1 || spec->n_pre_delay < 0 || spec->n_trunc < 0 ||
+        spec->n_init_hist < 0 || spec->n_delay_tail < 0 ||
+        spec->state_len < 0 || spec->dow_len < 0 || spec->n_nowcast < 0 ||
+        spec->start_time < 1) {
+        PyErr_SetString(PyExc_ValueError, "Invalid SMC specification dims");
+        return -1;
+    }
+    Py_ssize_t stp = (Py_ssize_t)S * T * cap;
+    Py_ssize_t nc_n = spec->n_nowcast < cap ? spec->n_nowcast : cap;
+
+    double *phi = NULL, *obs_c = NULL, *obs_t = NULL, *pre_d = NULL;
+    double *del_w = NULL, *tr_w = NULL, *dow_w = NULL, *rho = NULL;
+    double *imp = NULL, *ihist = NULL, *init_st = NULL, *ilrt = NULL;
+    double *idtail = NULL, *mulr = NULL;
+
+    if (pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 0), 0, 1, spec->ar_order, &phi,
+            NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 1), 0, spec->obs_mode == 0,
+            (Py_ssize_t)S * T, &obs_c, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 2), 0, spec->obs_mode == 1,
+            (Py_ssize_t)S * spec->n_delay * (spec->n_delay_tail + T), &obs_t,
+            NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 3), 0, 0,
+            (Py_ssize_t)S * spec->n_pre_delay, &pre_d, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 4), 0, 1,
+            (Py_ssize_t)S * spec->n_delay, &del_w, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 5), 0, 0, spec->n_trunc, &tr_w,
+            NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 6), 0, 0, spec->dow_len, &dow_w,
+            NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 7), 0, 1, S, &rho, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 8), 0, 0,
+            (Py_ssize_t)S * (spec->start_time + T - 1), &imp, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 9), 0, 0,
+            (Py_ssize_t)S * spec->n_init_hist, &ihist, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 10), 0, 0,
+            (Py_ssize_t)spec->state_len * P, &init_st, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 11), 0, 0,
+            (Py_ssize_t)S * spec->ar_order * P, &ilrt, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 12), 0, 0,
+            (Py_ssize_t)S * spec->n_delay_tail * P, &idtail, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(in_bufs, 13), 0, 1, S, &mulr, NULL
+        ) != 0) {
+        return -1;
+    }
+    spec->phi = phi;
+    spec->obs_cases = obs_c;
+    spec->obs_tri = obs_t;
+    spec->pre_delay_w = pre_d;
+    spec->delay_w = del_w;
+    spec->trunc_w = tr_w;
+    spec->dow_w = dow_w;
+    spec->rho = rho;
+    spec->imports = imp;
+    spec->init_hist = ihist;
+    spec->init_state = init_st;
+    spec->init_lrt = ilrt;
+    spec->init_dtail = idtail;
+    spec->mu_log_r = mulr;
+
+    Py_ssize_t l_eff_m1 = (spec->n_pre_delay > 0 ? (Py_ssize_t)spec->n_pre_delay - 1 : 0) +
+        (Py_ssize_t)spec->n_delay - 1;
+    Py_ssize_t tot_len = (Py_ssize_t)spec->n_delay_tail + (Py_ssize_t)T;
+    Py_ssize_t keep_tail = l_eff_m1 < tot_len ? l_eff_m1 : tot_len;
+    if (keep_tail < 0) {
+        keep_tail = 0;
+    }
+    if (pool_get_f64(
+            pool, PyTuple_GET_ITEM(out_bufs, 0), 1, 0, T, &out->ess, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(out_bufs, 1), 1, 1, stp, &out->rt_draws,
+            NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(out_bufs, 2), 1, 1, stp, &out->inf_draws,
+            NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(out_bufs, 3), 1, 1, stp, &out->rep_draws,
+            NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(out_bufs, 4), 1, spec->n_nowcast > 0,
+            (Py_ssize_t)S * T * nc_n, &out->nowcast_draws, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(out_bufs, 5), 1, 0,
+            (Py_ssize_t)spec->state_len * cap, &out->final_state, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(out_bufs, 6), 1, 1,
+            (Py_ssize_t)S * spec->ar_order * cap, &out->final_log_rt, NULL
+        ) != 0 ||
+        pool_get_f64(
+            pool, PyTuple_GET_ITEM(out_bufs, 7), 1, 0,
+            (Py_ssize_t)S * keep_tail * cap, &out->final_delay_tail, NULL
+        ) != 0) {
+        return -1;
+    }
+    return 0;
 }
 
-static PyObject *py_smc_run(PyObject *self, PyObject *args) {
-  (void)self;
-  PyObject *fn_ptrs, *spec_ints, *pf_params, *in_bufs, *out_bufs;
-  if (!PyArg_ParseTuple(
-          args, "OOOOO", &fn_ptrs, &spec_ints, &pf_params, &in_bufs, &out_bufs
-      )) {
-    return NULL;
-  }
-  double sigma_global, sigma_local, phi, disp, init_sd, ess_thresh;
-  if (!PyArg_ParseTuple(
-          pf_params, "dddddd",
-          &sigma_global, &sigma_local, &phi, &disp, &init_sd, &ess_thresh
-      )) {
-    return NULL;
-  }
-  if (!PyTuple_Check(out_bufs) || PyTuple_Size(out_bufs) != 8) {
-    PyErr_SetString(PyExc_ValueError, "out_bufs must have 8 elements");
-    return NULL;
-  }
-
-  cr_pf_spec_t sp;
-  int n_nc = 0;
-  uint64_t seed = 0;
-  py_buf_t in_b[10];
-  py_buf_t out_b[8];
-  for (int i = 0; i < 8; ++i) {
-    out_b[i].active = 0;
-  }
-  if (parse_pf_common(fn_ptrs, spec_ints, in_bufs, &sp, &n_nc, &seed, in_b) !=
-      0) {
-    return NULL;
-  }
-  sp.ess_thresh = ess_thresh;
-
-  for (int i = 0; i < 8; ++i) {
-    if (get_opt_buf(PyTuple_GET_ITEM(out_bufs, i), 1, &out_b[i]) != 0) {
-      for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-      for (int j = 0; j < i; ++j) rel_buf(&out_b[j]);
-      return NULL;
+static PyObject *py_run_smc(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (check_api_ready() != 0) {
+        return NULL;
     }
-  }
-  size_t stp = (size_t)sp.S * (size_t)sp.T * (size_t)sp.P;
-  int obad = 0;
-  obad |= check_req_buf(&out_b[1], stp, "rt_draws");
-  obad |= check_req_buf(&out_b[2], stp, "inf_draws");
-  obad |= check_req_buf(&out_b[3], stp, "rep_draws");
-  obad |= check_opt_len(&out_b[0], (size_t)sp.T, "ess");
-  if (n_nc > 0) {
-    int32_t d_nc = (n_nc < sp.P) ? n_nc : sp.P;
-    obad |= check_req_buf(
-        &out_b[4], (size_t)sp.S * (size_t)sp.T * (size_t)d_nc, "nowcast_draws"
-    );
-  }
-  if (sp.state_len > 0) {
-    obad |= check_opt_len(
-        &out_b[5], (size_t)sp.state_len * (size_t)sp.P, "final_state"
-    );
-  }
-  obad |= check_opt_len(&out_b[6], (size_t)sp.S * (size_t)sp.P, "final_lrt");
-  int32_t tot_len_pf = sp.n_delay_tail + sp.T;
-  int32_t keep_tail_pf =
-      (sp.L_delay - 1 < tot_len_pf) ? (sp.L_delay - 1) : tot_len_pf;
-  if (keep_tail_pf > 0) {
-    obad |= check_opt_len(
-        &out_b[7],
-        (size_t)sp.S * (size_t)keep_tail_pf * (size_t)sp.P,
-        "final_dtail"
-    );
-  }
-  if (obad != 0) {
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 8; ++j) rel_buf(&out_b[j]);
-    return NULL;
-  }
-
-  pf_work_t w;
-  if (alloc_pf_work(&sp, 1, &w) != 0) {
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 8; ++j) rel_buf(&out_b[j]);
-    return NULL;
-  }
-  for (int32_t p = 0; p < sp.P; ++p) {
-    w.disp_per_p[p] = disp;
-  }
-
-  cr_rng_t rng;
-  rng_seed(&rng, seed);
-
-  double ll = cr_pf_eval(
-      &rng, &sp, sigma_global, sigma_local, phi, disp, init_sd,
-      w.state_cur, w.state_tmp, w.lrt_cur, w.lrt_tmp, w.rt_step, w.y_step,
-      w.inf_buf, w.inf_tmp, w.log_w, w.norm_w, w.anc_step, w.anc_mat,
-      w.lrt_all, w.ess_vec, 1
-  );
-  if (!isfinite(ll)) {
-    free_pf_work(&w);
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 8; ++j) rel_buf(&out_b[j]);
-    PyErr_SetString(
-        PyExc_RuntimeError,
-        "Particle filter produced non-finite marginal likelihood"
-    );
-    return NULL;
-  }
-
-  trace_pf_slice(
-      &sp, 0, sp.P, w.inf_buf, w.lrt_all, w.anc_mat,
-      (double *)out_b[1].view.buf,
-      (double *)out_b[2].view.buf,
-      (double *)out_b[3].view.buf
-  );
-  double *nc_ptr = out_b[4].active ? (double *)out_b[4].view.buf : NULL;
-  int nc_rc = build_nowcast_draws(&rng, &sp, w.disp_per_p, n_nc, w.inf_buf, nc_ptr);
-  if (nc_rc != 0) {
-    free_pf_work(&w);
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 8; ++j) rel_buf(&out_b[j]);
-    PyErr_SetString(PyExc_RuntimeError, "Failed to draw reporting nowcasts");
-    return NULL;
-  }
-  pack_terminal(
-      &sp, w.state_cur, w.lrt_cur, w.inf_buf, w.ess_vec,
-      out_b[0].active ? (double *)out_b[0].view.buf : NULL,
-      out_b[5].active ? (double *)out_b[5].view.buf : NULL,
-      out_b[6].active ? (double *)out_b[6].view.buf : NULL,
-      out_b[7].active ? (double *)out_b[7].view.buf : NULL
-  );
-
-  free_pf_work(&w);
-  for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-  for (int j = 0; j < 8; ++j) rel_buf(&out_b[j]);
-  return PyFloat_FromDouble(ll);
-}
-
-static PyObject *py_smc2_run(PyObject *self, PyObject *args) {
-  (void)self;
-  PyObject *fn_ptrs, *spec_ints, *smc2_params, *in_bufs, *out_bufs;
-  if (!PyArg_ParseTuple(
-          args, "OOOOO", &fn_ptrs, &spec_ints, &smc2_params, &in_bufs,
-          &out_bufs
-      )) {
-    return NULL;
-  }
-  int M, n_rejuv, P_max;
-  PyObject *o_th_init, *o_th_lo, *o_th_hi, *o_prop;
-  double init_sd, ess_thresh, min_acc;
-  if (!PyArg_ParseTuple(
-          smc2_params, "iiOOOOddid",
-          &M, &n_rejuv, &o_th_init, &o_th_lo, &o_th_hi, &o_prop,
-          &init_sd, &ess_thresh, &P_max, &min_acc
-      )) {
-    return NULL;
-  }
-  if (M < 1 || n_rejuv < 0) {
-    PyErr_SetString(PyExc_ValueError, "M >= 1 and n_rejuv >= 0 required");
-    return NULL;
-  }
-  if (!PyTuple_Check(out_bufs) || PyTuple_Size(out_bufs) != 10) {
-    PyErr_SetString(PyExc_ValueError, "out_bufs must have 10 elements");
-    return NULL;
-  }
-
-  cr_pf_spec_t sp;
-  int n_nc = 0;
-  uint64_t seed = 0;
-  py_buf_t in_b[10];
-  py_buf_t th_b[4];
-  py_buf_t out_b[10];
-  for (int i = 0; i < 4; ++i) th_b[i].active = 0;
-  for (int i = 0; i < 10; ++i) out_b[i].active = 0;
-
-  if (parse_pf_common(fn_ptrs, spec_ints, in_bufs, &sp, &n_nc, &seed, in_b) !=
-      0) {
-    return NULL;
-  }
-  if (P_max < sp.P) {
-    P_max = sp.P;
-  }
-  sp.ess_thresh = ess_thresh;
-
-  PyObject *th_objs[4] = {o_th_init, o_th_lo, o_th_hi, o_prop};
-  for (int i = 0; i < 4; ++i) {
-    if (get_opt_buf(th_objs[i], 0, &th_b[i]) != 0) {
-      for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-      for (int j = 0; j < i; ++j) rel_buf(&th_b[j]);
-      return NULL;
-    }
-  }
-  for (int i = 0; i < 10; ++i) {
-    if (get_opt_buf(PyTuple_GET_ITEM(out_bufs, i), 1, &out_b[i]) != 0) {
-      for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-      for (int j = 0; j < 4; ++j) rel_buf(&th_b[j]);
-      for (int j = 0; j < i; ++j) rel_buf(&out_b[j]);
-      return NULL;
-    }
-  }
-  size_t stp_max = (size_t)sp.S * (size_t)sp.T * (size_t)P_max;
-  int s2bad = 0;
-  s2bad |= check_req_buf(&th_b[0], 4 * (size_t)M, "th_init");
-  s2bad |= check_req_buf(&th_b[1], 4, "th_lo");
-  s2bad |= check_req_buf(&th_b[2], 4, "th_hi");
-  s2bad |= check_req_buf(&th_b[3], 4, "prop_sd");
-  s2bad |= check_req_buf(&out_b[1], stp_max, "rt_draws");
-  s2bad |= check_req_buf(&out_b[2], stp_max, "inf_draws");
-  s2bad |= check_req_buf(&out_b[3], stp_max, "rep_draws");
-  s2bad |= check_req_buf(&out_b[8], 4 * (size_t)M, "theta_out");
-  s2bad |= check_req_buf(&out_b[9], (size_t)M, "ll_m_out");
-  s2bad |= check_opt_len(&out_b[0], (size_t)sp.T, "ess");
-  if (n_nc > 0) {
-    int32_t d_nc = (n_nc < P_max) ? n_nc : P_max;
-    s2bad |= check_req_buf(
-        &out_b[4], (size_t)sp.S * (size_t)sp.T * (size_t)d_nc, "nowcast_draws"
-    );
-  }
-  if (sp.state_len > 0) {
-    s2bad |= check_opt_len(
-        &out_b[5], (size_t)sp.state_len * (size_t)P_max, "final_state"
-    );
-  }
-  s2bad |= check_opt_len(&out_b[6], (size_t)sp.S * (size_t)P_max, "final_lrt");
-  int32_t tot_len_s2 = sp.n_delay_tail + sp.T;
-  int32_t keep_tail_s2 =
-      (sp.L_delay - 1 < tot_len_s2) ? (sp.L_delay - 1) : tot_len_s2;
-  if (keep_tail_s2 > 0) {
-    s2bad |= check_opt_len(
-        &out_b[7],
-        (size_t)sp.S * (size_t)keep_tail_s2 * (size_t)P_max,
-        "final_dtail"
-    );
-  }
-  if (s2bad != 0) {
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 4; ++j) rel_buf(&th_b[j]);
-    for (int j = 0; j < 10; ++j) rel_buf(&out_b[j]);
-    return NULL;
-  }
-
-  int32_t P_cur = sp.P;
-  sp.P = P_max;
-  pf_work_t w;
-  if (alloc_pf_work(&sp, 1, &w) != 0) {
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 4; ++j) rel_buf(&th_b[j]);
-    for (int j = 0; j < 10; ++j) rel_buf(&out_b[j]);
-    return NULL;
-  }
-  sp.P = P_cur;
-
-  const double *th_init = (const double *)th_b[0].view.buf;
-  const double *th_lo = (const double *)th_b[1].view.buf;
-  const double *th_hi = (const double *)th_b[2].view.buf;
-  const double *prop_sd = (const double *)th_b[3].view.buf;
-  double *theta = (double *)out_b[8].view.buf;
-  double *ll_m = (double *)out_b[9].view.buf;
-
-  size_t st_n_max = (size_t)sp.state_len * (size_t)P_max;
-  size_t sp_n_max = (size_t)sp.S * (size_t)P_max;
-  size_t ib_stride = (size_t)sp.S * (size_t)(sp.n_delay_tail + sp.T);
-  size_t ib_n_max = ib_stride * (size_t)P_max;
-
-  double *theta_tmp = (double *)calloc(4 * (size_t)M, sizeof(double));
-  double *ll_tmp = (double *)calloc((size_t)M, sizeof(double));
-  double *new_ll = (double *)calloc((size_t)M, sizeof(double));
-  double *ex_lw = (double *)calloc((size_t)M, sizeof(double));
-  double *ex_w = (double *)calloc((size_t)M, sizeof(double));
-  double *w_m = (double *)calloc((size_t)M, sizeof(double));
-  int32_t *anc_m = (int32_t *)calloc((size_t)M, sizeof(int32_t));
-  double *ess_comp = (double *)calloc(sp.T > 0 ? (size_t)sp.T : 1, sizeof(double));
-  double *state_comp = (double *)calloc(st_n_max > 0 ? st_n_max : 1, sizeof(double));
-  double *lrt_comp = (double *)calloc(sp_n_max > 0 ? sp_n_max : 1, sizeof(double));
-  double *inf_comp = (double *)calloc(ib_n_max > 0 ? ib_n_max : 1, sizeof(double));
-
-  if (!theta_tmp || !ll_tmp || !new_ll || !ex_lw || !ex_w || !w_m || !anc_m ||
-      !ess_comp || !state_comp || !lrt_comp || !inf_comp) {
-    free(theta_tmp); free(ll_tmp); free(new_ll); free(ex_lw); free(ex_w);
-    free(w_m); free(anc_m);
-    free(ess_comp); free(state_comp); free(lrt_comp); free(inf_comp);
-    free_pf_work(&w);
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 4; ++j) rel_buf(&th_b[j]);
-    for (int j = 0; j < 10; ++j) rel_buf(&out_b[j]);
-    return PyErr_NoMemory();
-  }
-
-  memcpy(theta, th_init, 4 * (size_t)M * sizeof(double));
-  double eff_prop[4];
-  for (int j = 0; j < 4; ++j) {
-    eff_prop[j] = (th_hi[j] > th_lo[j]) ? prop_sd[j] : 0.0;
-  }
-
-  cr_rng_t rng;
-  rng_seed(&rng, seed);
-
-  double max_ll = -INFINITY;
-  for (int32_t m = 0; m < M; ++m) {
-    const double *tm = theta + 4 * m;
-    double lp = prior_logpdf(tm, th_lo, th_hi);
-    if (!isfinite(lp)) {
-      ll_m[m] = -INFINITY;
-      continue;
-    }
-    ll_m[m] = lp + cr_pf_eval(
-        &rng, &sp, tm[0], tm[1], tm[2], tm[3], init_sd,
-        w.state_cur, w.state_tmp, w.lrt_cur, w.lrt_tmp, w.rt_step, w.y_step,
-        w.inf_buf, w.inf_tmp, w.log_w, w.norm_w, w.anc_step, NULL, NULL, NULL,
-        0
-    );
-    if (ll_m[m] > max_ll) {
-      max_ll = ll_m[m];
-    }
-  }
-  if (!isfinite(max_ll)) {
-    free(theta_tmp); free(ll_tmp); free(new_ll); free(ex_lw); free(ex_w);
-    free(w_m); free(anc_m);
-    free(ess_comp); free(state_comp); free(lrt_comp); free(inf_comp);
-    free_pf_work(&w);
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 4; ++j) rel_buf(&th_b[j]);
-    for (int j = 0; j < 10; ++j) rel_buf(&out_b[j]);
-    PyErr_SetString(
-        PyExc_RuntimeError,
-        "All SMC2 parameter particles produced non-finite likelihood"
-    );
-    return NULL;
-  }
-
-  double sum_w = 0.0;
-  for (int32_t m = 0; m < M; ++m) {
-    w_m[m] = isfinite(ll_m[m]) ? exp(ll_m[m] - max_ll) : 0.0;
-    sum_w += w_m[m];
-  }
-  double log_ev = max_ll + log(sum_w / (double)M);
-  double sum_sq = 0.0;
-  for (int32_t m = 0; m < M; ++m) {
-    w_m[m] /= sum_w;
-    sum_sq += w_m[m] * w_m[m];
-  }
-  double outer_ess = 1.0 / sum_sq;
-
-  systematic_resample(&rng, M, w_m, anc_m);
-  for (int32_t m = 0; m < M; ++m) {
-    int32_t a = anc_m[m];
-    memcpy(theta_tmp + 4 * m, theta + 4 * a, 4 * sizeof(double));
-    ll_tmp[m] = ll_m[a];
-  }
-  memcpy(theta, theta_tmp, 4 * (size_t)M * sizeof(double));
-  memcpy(ll_m, ll_tmp, (size_t)M * sizeof(double));
-
-  int32_t n_acc = 0;
-  int32_t n_prop = 0;
-  int32_t n_expansions = 0;
-  int any_free = 0;
-  for (int j = 0; j < 4; ++j) {
-    if (eff_prop[j] > 0.0) {
-      any_free = 1;
-    }
-  }
-  int32_t sweep_limit = n_rejuv;
-  for (int32_t step = 0; step < sweep_limit && any_free; ++step) {
-    int32_t step_acc = 0;
-    int32_t step_prop = 0;
-    for (int32_t m = 0; m < M; ++m) {
-      double cand[4];
-      for (int j = 0; j < 4; ++j) {
-        cand[j] = theta[4 * m + j] +
-            ((eff_prop[j] > 0.0) ? eff_prop[j] * rng_norm(&rng) : 0.0);
-      }
-      ++n_prop;
-      ++step_prop;
-      double lp = prior_logpdf(cand, th_lo, th_hi);
-      if (!isfinite(lp)) {
-        continue;
-      }
-      double cand_ll = lp + cr_pf_eval(
-          &rng, &sp, cand[0], cand[1], cand[2], cand[3], init_sd,
-          w.state_cur, w.state_tmp, w.lrt_cur, w.lrt_tmp, w.rt_step, w.y_step,
-          w.inf_buf, w.inf_tmp, w.log_w, w.norm_w, w.anc_step, NULL, NULL,
-          NULL, 0
-      );
-      if (isfinite(cand_ll) && log(rng_unif(&rng)) < (cand_ll - ll_m[m])) {
-        memcpy(theta + 4 * m, cand, 4 * sizeof(double));
-        ll_m[m] = cand_ll;
-        ++n_acc;
-        ++step_acc;
-      }
-    }
-    if (step_prop > 0 && ((double)step_acc / (double)step_prop) < min_acc &&
-        sp.P < P_max && n_expansions < 10) {
-      int32_t P_next = (sp.P <= P_max / 2) ? (sp.P * 2) : P_max;
-      sp.P = P_next;
-      double max_ex = -INFINITY;
-      for (int32_t m = 0; m < M; ++m) {
-        const double *tm = theta + 4 * m;
-        double lp = prior_logpdf(tm, th_lo, th_hi);
-        if (!isfinite(lp)) {
-          new_ll[m] = -INFINITY;
-          ex_lw[m] = -INFINITY;
-          continue;
-        }
-        double nll = lp + cr_pf_eval(
-            &rng, &sp, tm[0], tm[1], tm[2], tm[3], init_sd,
-            w.state_cur, w.state_tmp, w.lrt_cur, w.lrt_tmp, w.rt_step,
-            w.y_step, w.inf_buf, w.inf_tmp, w.log_w, w.norm_w, w.anc_step,
-            NULL, NULL, NULL, 0
+    if (nargs != 4) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "run_smc(spec_ints, pf_params, in_bufs, out_bufs) takes 4 args"
         );
-        new_ll[m] = nll;
-        double diff =
-            (isfinite(nll) && isfinite(ll_m[m])) ? (nll - ll_m[m]) : -INFINITY;
-        ex_lw[m] = diff;
-        if (diff > max_ex) {
-          max_ex = diff;
-        }
-      }
-      if (isfinite(max_ex)) {
-        double sum_ex = 0.0;
-        for (int32_t m = 0; m < M; ++m) {
-          ex_w[m] = isfinite(ex_lw[m]) ? exp(ex_lw[m] - max_ex) : 0.0;
-          sum_ex += ex_w[m];
-        }
-        if (sum_ex > 0.0 && isfinite(sum_ex)) {
-          log_ev += max_ex + log(sum_ex / (double)M);
-          double ex_sq = 0.0;
-          for (int32_t m = 0; m < M; ++m) {
-            ex_w[m] /= sum_ex;
-            ex_sq += ex_w[m] * ex_w[m];
-          }
-          outer_ess = 1.0 / ex_sq;
-          systematic_resample(&rng, M, ex_w, anc_m);
-          for (int32_t m = 0; m < M; ++m) {
-            int32_t a = anc_m[m];
-            memcpy(theta_tmp + 4 * m, theta + 4 * a, 4 * sizeof(double));
-            ll_tmp[m] = new_ll[a];
-          }
-          memcpy(theta, theta_tmp, 4 * (size_t)M * sizeof(double));
-          memcpy(ll_m, ll_tmp, (size_t)M * sizeof(double));
-          P_cur = P_next;
-          ++n_expansions;
-          if (step + 1 == sweep_limit) {
-            ++sweep_limit;
-          }
-        } else {
-          sp.P = P_cur;
-        }
-      } else {
-        sp.P = P_cur;
-      }
+        return NULL;
     }
-  }
+    buf_pool_t pool;
+    pool.count = 0;
+    cr_smc_spec_t spec;
+    cr_smc_out_t out;
+    if (parse_smc_spec(
+            &pool, args[0], args[1], args[2], args[3], 0, &spec, &out
+        ) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    int32_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_api.smc_run(&spec, &out);
+    Py_END_ALLOW_THREADS
+    pool_release(&pool);
+    if (check_cr_status(st, "cr_smc_run") != 0) {
+        return NULL;
+    }
+    return Py_BuildValue("(di)", out.log_lik, (int)out.keep_tail);
+}
 
-  int32_t K_sub = (M < 16) ? M : 16;
-  if (K_sub > sp.P) {
-    K_sub = sp.P;
-  }
-  double ref_ll_sum = 0.0;
-  int32_t ref_ll_n = 0;
-  for (int32_t g = 0; g < K_sub; ++g) {
-    int32_t p_lo = (int32_t)(((int64_t)g * sp.P) / K_sub);
-    int32_t p_hi = (int32_t)(((int64_t)(g + 1) * sp.P) / K_sub);
-    if (p_lo >= p_hi) {
-      continue;
+static PyObject *py_run_smc2(
+    PyObject *self, PyObject *const *args, Py_ssize_t nargs
+) {
+    (void)self;
+    if (check_api_ready() != 0) {
+        return NULL;
     }
-    int32_t m_idx = (int32_t)(((int64_t)g * M) / K_sub);
-    const double *tm = theta + 4 * m_idx;
-    double sub_ll = cr_pf_eval(
-        &rng, &sp, tm[0], tm[1], tm[2], tm[3], init_sd,
-        w.state_cur, w.state_tmp, w.lrt_cur, w.lrt_tmp, w.rt_step, w.y_step,
-        w.inf_buf, w.inf_tmp, w.log_w, w.norm_w, w.anc_step, w.anc_mat,
-        w.lrt_all, w.ess_vec, 1
+    if (nargs != 5) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "run_smc2(spec_ints, pf_params, smc2_params, in_bufs, out_bufs) "
+            "takes 5 args"
+        );
+        return NULL;
+    }
+    if (!PyTuple_Check(args[2]) || PyTuple_GET_SIZE(args[2]) != 13 ||
+        !PyTuple_Check(args[4]) || PyTuple_GET_SIZE(args[4]) != 11) {
+        PyErr_SetString(PyExc_TypeError, "Malformed SMC2 argument tuples");
+        return NULL;
+    }
+    cr_smc2_spec_t spec2;
+    cr_smc2_out_t out2;
+    memset(&spec2, 0, sizeof(spec2));
+    memset(&out2, 0, sizeof(out2));
+
+    PyObject *s2 = args[2];
+    spec2.max_particles = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 0));
+    spec2.n_param_particles = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 1));
+    spec2.n_rejuvenate = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 2));
+    spec2.proposal_mode = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 3));
+    spec2.estimate_dow = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 4));
+    spec2.min_accept_rate = PyFloat_AsDouble(PyTuple_GET_ITEM(s2, 5));
+    spec2.proposal_scale = PyFloat_AsDouble(PyTuple_GET_ITEM(s2, 6));
+    spec2.dow_prior_sd = PyFloat_AsDouble(PyTuple_GET_ITEM(s2, 7));
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+
+    buf_pool_t pool;
+    pool.count = 0;
+    if (parse_smc_spec(
+            &pool, args[0], args[1], args[3], args[4], spec2.max_particles,
+            &spec2.base, &out2.pf
+        ) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    Py_ssize_t d_core = (Py_ssize_t)(3 + spec2.base.ar_order);
+    Py_ssize_t M = (Py_ssize_t)spec2.n_param_particles;
+    Py_ssize_t dw = (Py_ssize_t)spec2.base.dow_len;
+    double *p_lo = NULL, *p_hi = NULL, *p_sd = NULL, *th_in = NULL, *dw_in = NULL;
+    if (pool_get_f64(
+            &pool, PyTuple_GET_ITEM(s2, 8), 0, 1, d_core, &p_lo, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, PyTuple_GET_ITEM(s2, 9), 0, 1, d_core, &p_hi, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, PyTuple_GET_ITEM(s2, 10), 0, 0, d_core, &p_sd, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, PyTuple_GET_ITEM(s2, 11), 0, 1, d_core * M, &th_in, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, PyTuple_GET_ITEM(s2, 12), 0, spec2.estimate_dow != 0,
+            (dw > 1 ? dw - 1 : 0) * M, &dw_in, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, PyTuple_GET_ITEM(args[4], 8), 1, 1, d_core * M,
+            &out2.theta_draws, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, PyTuple_GET_ITEM(args[4], 9), 1, 1, M,
+            &out2.param_log_liks, NULL
+        ) != 0 ||
+        pool_get_f64(
+            &pool, PyTuple_GET_ITEM(args[4], 10), 1, spec2.estimate_dow != 0,
+            dw * M, &out2.dow_draws, NULL
+        ) != 0) {
+        pool_release(&pool);
+        return NULL;
+    }
+    spec2.prior_lower = p_lo;
+    spec2.prior_upper = p_hi;
+    spec2.proposal_sd = p_sd;
+    spec2.theta_init = th_in;
+    spec2.dow_init = dw_in;
+
+    int32_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_api.smc2_run(&spec2, &out2);
+    Py_END_ALLOW_THREADS
+    pool_release(&pool);
+    if (check_cr_status(st, "cr_smc2_run") != 0) {
+        return NULL;
+    }
+    return Py_BuildValue(
+        "(didddii)",
+        out2.pf.log_lik,
+        (int)out2.pf.keep_tail,
+        out2.log_evidence,
+        out2.outer_ess,
+        out2.accept_rate,
+        (int)out2.final_n_particles,
+        (int)out2.n_expansions
     );
-    if (!isfinite(sub_ll)) {
-      sub_ll = cr_pf_eval(
-          &rng, &sp, tm[0], tm[1], tm[2], tm[3], init_sd,
-          w.state_cur, w.state_tmp, w.lrt_cur, w.lrt_tmp, w.rt_step, w.y_step,
-          w.inf_buf, w.inf_tmp, w.log_w, w.norm_w, w.anc_step, w.anc_mat,
-          w.lrt_all, w.ess_vec, 1
-      );
-    }
-    if (!isfinite(sub_ll)) {
-      free(theta_tmp); free(ll_tmp); free(new_ll); free(ex_lw); free(ex_w);
-      free(w_m); free(anc_m);
-      free(ess_comp); free(state_comp); free(lrt_comp); free(inf_comp);
-      free_pf_work(&w);
-      for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-      for (int j = 0; j < 4; ++j) rel_buf(&th_b[j]);
-      for (int j = 0; j < 10; ++j) rel_buf(&out_b[j]);
-      PyErr_SetString(
-          PyExc_RuntimeError,
-          "SMC2 trajectory reconstruction produced non-finite likelihood"
-      );
-      return NULL;
-    }
-    ref_ll_sum += sub_ll;
-    ++ref_ll_n;
-    int32_t n_slice = p_hi - p_lo;
-    if (sp.state_len > 0) {
-      memcpy(
-          state_comp + (size_t)p_lo * (size_t)sp.state_len,
-          w.state_cur + (size_t)p_lo * (size_t)sp.state_len,
-          (size_t)n_slice * (size_t)sp.state_len * sizeof(double)
-      );
-    }
-    memcpy(
-        lrt_comp + (size_t)p_lo * (size_t)sp.S,
-        w.lrt_cur + (size_t)p_lo * (size_t)sp.S,
-        (size_t)n_slice * (size_t)sp.S * sizeof(double)
-    );
-    memcpy(
-        inf_comp + (size_t)p_lo * ib_stride,
-        w.inf_buf + (size_t)p_lo * ib_stride,
-        (size_t)n_slice * ib_stride * sizeof(double)
-    );
-    for (int32_t p = p_lo; p < p_hi; ++p) {
-      w.disp_per_p[p] = tm[3];
-    }
-    double w_slice = (double)n_slice / (double)sp.P;
-    for (int32_t t = 0; t < sp.T; ++t) {
-      ess_comp[t] += w_slice * w.ess_vec[t];
-    }
-    trace_pf_slice(
-        &sp, p_lo, p_hi, w.inf_buf, w.lrt_all, w.anc_mat,
-        (double *)out_b[1].view.buf,
-        (double *)out_b[2].view.buf,
-        (double *)out_b[3].view.buf
-    );
-  }
-
-  double *nc_ptr = out_b[4].active ? (double *)out_b[4].view.buf : NULL;
-  int nc_rc = build_nowcast_draws(&rng, &sp, w.disp_per_p, n_nc, inf_comp, nc_ptr);
-  if (nc_rc != 0) {
-    free(theta_tmp); free(ll_tmp); free(new_ll); free(ex_lw); free(ex_w);
-    free(w_m); free(anc_m);
-    free(ess_comp); free(state_comp); free(lrt_comp); free(inf_comp);
-    free_pf_work(&w);
-    for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-    for (int j = 0; j < 4; ++j) rel_buf(&th_b[j]);
-    for (int j = 0; j < 10; ++j) rel_buf(&out_b[j]);
-    PyErr_SetString(PyExc_RuntimeError, "Failed to draw reporting nowcasts");
-    return NULL;
-  }
-
-  pack_terminal(
-      &sp, state_comp, lrt_comp, inf_comp, ess_comp,
-      out_b[0].active ? (double *)out_b[0].view.buf : NULL,
-      out_b[5].active ? (double *)out_b[5].view.buf : NULL,
-      out_b[6].active ? (double *)out_b[6].view.buf : NULL,
-      out_b[7].active ? (double *)out_b[7].view.buf : NULL
-  );
-
-  double ref_ll = (ref_ll_n > 0) ? (ref_ll_sum / (double)ref_ll_n) : log_ev;
-  double acc_rate = (n_prop > 0) ? ((double)n_acc / (double)n_prop) : NAN;
-
-  free(theta_tmp); free(ll_tmp); free(new_ll); free(ex_lw); free(ex_w);
-  free(w_m); free(anc_m);
-  free(ess_comp); free(state_comp); free(lrt_comp); free(inf_comp);
-  free_pf_work(&w);
-  for (int j = 0; j < 10; ++j) rel_buf(&in_b[j]);
-  for (int j = 0; j < 4; ++j) rel_buf(&th_b[j]);
-  for (int j = 0; j < 10; ++j) rel_buf(&out_b[j]);
-  return Py_BuildValue(
-      "(ddddii)", ref_ll, log_ev, outer_ess, acc_rate, (int)sp.P,
-      (int)n_expansions
-  );
 }
 
 static PyMethodDef SmcMethods[] = {
-    {"smc_run", py_smc_run, METH_VARARGS, "Run C sequential Monte Carlo filter"},
-    {"smc2_run", py_smc2_run, METH_VARARGS, "Run C SMC2 parameter+state filter"},
-    {NULL, NULL, 0, NULL}
+    {"init_api", (PyCFunction)(void (*)(void))py_init_api, METH_FASTCALL,
+     "Register C API function pointers from libcomposablerecurrences."},
+    {"compose_delays", (PyCFunction)(void (*)(void))py_compose_delays,
+     METH_FASTCALL,
+     "Compose multiple discrete delay PMFs in C with GIL released."},
+    {"recurrence_simple", (PyCFunction)(void (*)(void))py_recurrence_simple,
+     METH_FASTCALL,
+     "Run simple linear renewal recurrence with GIL released."},
+    {"recurrence_depletion",
+     (PyCFunction)(void (*)(void))py_recurrence_depletion, METH_FASTCALL,
+     "Run single-pool susceptible depletion recurrence with GIL released."},
+    {"convolve_fixed", (PyCFunction)(void (*)(void))py_convolve_fixed,
+     METH_FASTCALL,
+     "Run fixed-kernel scalar-gain convolution with GIL released."},
+    {"contributions_fixed",
+     (PyCFunction)(void (*)(void))py_contributions_fixed, METH_FASTCALL,
+     "Run fixed-kernel scalar-gain contributions with GIL released."},
+    {"step_particles", (PyCFunction)(void (*)(void))py_step_particles,
+     METH_FASTCALL,
+     "Advance particle batch through recurrence pipeline with GIL released."},
+    {"run_smc", (PyCFunction)(void (*)(void))py_run_smc, METH_FASTCALL,
+     "Run Negative Binomial SMC particle filter with GIL released."},
+    {"run_smc2", (PyCFunction)(void (*)(void))py_run_smc2, METH_FASTCALL,
+     "Run adaptive Negative Binomial SMC2 with GIL released."},
+    {NULL, NULL, 0, NULL},
 };
 
-static struct PyModuleDef smcmodule = {
+static struct PyModuleDef smc_module = {
     PyModuleDef_HEAD_INIT,
     "_smc",
-    "Compiled C99 SMC and SMC2 engine for composablerecurrences.",
+    "Thin CPython buffer-protocol bridge to libcomposablerecurrences.",
     -1,
-    SmcMethods
+    SmcMethods,
 };
 
 PyMODINIT_FUNC PyInit__smc(void) {
-  return PyModule_Create(&smcmodule);
+    return PyModule_Create(&smc_module);
 }
