@@ -6,7 +6,7 @@ if sys.platform == "win32":
     compile_args = ["/O2", "/std:c11"]
     libraries: list[str] = []
 else:
-    compile_args = ["-O3", "-std=c99"]
+    compile_args = ["-O3", "-std=c99", "-Wall", "-Wextra"]
     libraries = ["m"]
 
 ext_modules = [

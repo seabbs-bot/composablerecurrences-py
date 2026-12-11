@@ -20,6 +20,8 @@ jobs:
         run: uv run ruff check src tests scripts
       - name: Ruff format check
         run: uv run ruff format --check src tests scripts
+      - name: Codespell check
+        run: uv run codespell
       - name: Mypy strict check
         run: uv run mypy src
 

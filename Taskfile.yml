@@ -7,10 +7,11 @@ tasks:
       - uv sync --all-groups
 
   lint:
-    desc: Run ruff lint and format checks
+    desc: Run ruff lint, format, and codespell checks
     cmds:
       - uv run ruff check src tests scripts
       - uv run ruff format --check src tests scripts
+      - uv run codespell
 
   typecheck:
     desc: Run strict mypy checks
