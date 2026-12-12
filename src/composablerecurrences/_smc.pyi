@@ -86,6 +86,8 @@ def step_particles(
     n_strata: int,
     n_times: int,
     n_particles: int,
+    state_len: int,
+    trace_rows: int,
 ) -> None: ...
 def run_smc(
     spec_ints: tuple[int, ...],

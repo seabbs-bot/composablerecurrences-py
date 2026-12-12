@@ -11,6 +11,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -64,23 +65,19 @@ CR_PROPOSAL_RW_DIAG: Final[int] = 2
 _RELEASE_ASSETS: Final[dict[str, tuple[str, str]]] = {
     "linux-x86_64": (
         "libcomposablerecurrences-linux-x86_64.tar.gz",
-        "0c7c3ce6c1a7b6e945304670b80090b9"
-        "580cb3f0482ea847bf8f9368778a3cde",
+        "0c7c3ce6c1a7b6e945304670b80090b9580cb3f0482ea847bf8f9368778a3cde",
     ),
     "linux-aarch64": (
         "libcomposablerecurrences-linux-aarch64.tar.gz",
-        "c123496d895d08b98aae260691a5ebd7"
-        "87303bb3b4255d224468352619fc3473",
+        "c123496d895d08b98aae260691a5ebd787303bb3b4255d224468352619fc3473",
     ),
     "macos-aarch64": (
         "libcomposablerecurrences-macos-aarch64.tar.gz",
-        "c16d7780e0316a1c457073d74fc414d0"
-        "1dce312231c32f46cb953b19f4538c76",
+        "c16d7780e0316a1c457073d74fc414d01dce312231c32f46cb953b19f4538c76",
     ),
     "windows-x86_64": (
         "libcomposablerecurrences-windows-x86_64.zip",
-        "8894cdb535227cb3302a4b9adefd26f5"
-        "1b66c76d854befa12d89d35a06c2694f",
+        "8894cdb535227cb3302a4b9adefd26f51b66c76d854befa12d89d35a06c2694f",
     ),
 }
 
@@ -277,6 +274,7 @@ class CrSmc2Out(ctypes.Structure):
 _LOADED_LIB: ctypes.CDLL | None = None
 _LOADED_PATH: Path | None = None
 _DLL_HANDLES: list[object] = []
+_LIB_LOCK: Final[threading.Lock] = threading.Lock()
 
 
 def _detect_target() -> str | None:
@@ -340,7 +338,10 @@ def _sha256_file(path: Path) -> str:
 
 def _download_bundle(dest: Path, target: str) -> Path:
     asset, expected_sha = _RELEASE_ASSETS[target]
-    tag = os.environ.get("COMPOSABLERECURRENCES_CLIB_TAG", CR_CLIB_TAG)
+    tag = (
+        os.environ.get("COMPOSABLERECURRENCES_CLIB_TAG", CR_CLIB_TAG).strip()
+        or CR_CLIB_TAG
+    )
     base_url = os.environ.get("COMPOSABLERECURRENCES_RELEASE_BASE", "").strip()
     if not base_url:
         base_url = (
@@ -360,7 +361,7 @@ def _download_bundle(dest: Path, target: str) -> Path:
         has_base_override = bool(
             os.environ.get("COMPOSABLERECURRENCES_RELEASE_BASE", "").strip()
         )
-        if expected_sha and not has_base_override:
+        if expected_sha and not has_base_override and tag == CR_CLIB_TAG:
             actual = _sha256_file(archive)
             if actual != expected_sha:
                 raise RuntimeError(
@@ -400,8 +401,12 @@ def _download_bundle(dest: Path, target: str) -> Path:
     return found
 
 
-def resolve_lib_path() -> Path:
-    """Resolve the path to ``libcomposablerecurrences``."""
+def resolve_lib_path(*, download: bool = True) -> Path:
+    """Resolve the path to ``libcomposablerecurrences``.
+
+    When ``download=False``, raises ``FileNotFoundError`` if no local or cached
+    library exists instead of downloading a release bundle.
+    """
     env_lib = os.environ.get("COMPOSABLERECURRENCES_LIB", "").strip()
     if env_lib:
         p = Path(env_lib).expanduser().resolve()
@@ -420,6 +425,10 @@ def resolve_lib_path() -> Path:
     found = _find_in_bundle(cached, target)
     if found is not None:
         return found.resolve()
+    if not download:
+        raise FileNotFoundError(
+            "libcomposablerecurrences not found locally and download=False"
+        )
     if os.environ.get("COMPOSABLERECURRENCES_OFFLINE", "").lower() == "true":
         raise RuntimeError(
             "libcomposablerecurrences not found locally and offline mode set"
@@ -624,8 +633,9 @@ def _load_windows(path: Path) -> ctypes.CDLL:
         "libpcre2-8.dll",
         "libopenblas64_.dll",
     )
+    had_path = "PATH" in os.environ
     old_path = os.environ.get("PATH", "")
-    os.environ["PATH"] = f"{lib_dir};{old_path}"
+    os.environ["PATH"] = f"{lib_dir};{old_path}" if old_path else str(lib_dir)
     try:
         for dll in preload:
             candidate = lib_dir / dll
@@ -635,7 +645,10 @@ def _load_windows(path: Path) -> ctypes.CDLL:
         _bind_prototypes(lib)
         abi = int(lib.cr_abi_version())
     finally:
-        os.environ["PATH"] = old_path
+        if had_path:
+            os.environ["PATH"] = old_path
+        else:
+            os.environ.pop("PATH", None)
     if abi != CR_ABI_VERSION:
         raise RuntimeError(
             f"ABI mismatch for {path}: expected {CR_ABI_VERSION}, got {abi}"
@@ -648,25 +661,29 @@ def get_lib() -> ctypes.CDLL:
     global _LOADED_LIB, _LOADED_PATH
     if _LOADED_LIB is not None:
         return _LOADED_LIB
-    path = resolve_lib_path()
-    if sys.platform == "win32":
-        lib = _load_windows(path)
-    else:
-        lib = ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
-        _bind_prototypes(lib)
-        abi = int(lib.cr_abi_version())
-        if abi != CR_ABI_VERSION:
-            raise RuntimeError(
-                f"ABI mismatch for {path}: expected {CR_ABI_VERSION}, got {abi}"
-            )
-    ptrs = {
-        sym: int(ctypes.cast(getattr(lib, sym), ctypes.c_void_p).value or 0)
-        for sym in _API_SYMBOLS
-    }
-    _smc.init_api(ptrs)
-    _LOADED_LIB = lib
-    _LOADED_PATH = path
-    return lib
+    with _LIB_LOCK:
+        if _LOADED_LIB is not None:
+            return _LOADED_LIB
+        path = resolve_lib_path()
+        if sys.platform == "win32":
+            lib = _load_windows(path)
+        else:
+            lib = ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
+            _bind_prototypes(lib)
+            abi = int(lib.cr_abi_version())
+            if abi != CR_ABI_VERSION:
+                raise RuntimeError(
+                    f"ABI mismatch for {path}: expected {CR_ABI_VERSION}, "
+                    f"got {abi}"
+                )
+        ptrs = {
+            sym: int(ctypes.cast(getattr(lib, sym), ctypes.c_void_p).value or 0)
+            for sym in _API_SYMBOLS
+        }
+        _smc.init_api(ptrs)
+        _LOADED_LIB = lib
+        _LOADED_PATH = path
+        return lib
 
 
 def check_status(status: int, where: str) -> None:
@@ -700,8 +717,10 @@ def has_lib() -> bool:
 
 
 def lib_path() -> str | None:
-    """Return the resolved path to libcomposablerecurrences, or None."""
+    """Return local path to libcomposablerecurrences without downloading."""
+    if _LOADED_PATH is not None:
+        return str(_LOADED_PATH)
     try:
-        return str(resolve_lib_path())
+        return str(resolve_lib_path(download=False))
     except Exception:
         return None

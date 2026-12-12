@@ -59,6 +59,50 @@ static void pool_release(buf_pool_t *pool) {
     pool->count = 0;
 }
 
+static int parse_i32(PyObject *obj, int32_t *out) {
+    long long val = PyLong_AsLongLong(obj);
+    if (val == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    if (val < (long long)INT32_MIN || val > (long long)INT32_MAX) {
+        PyErr_SetString(PyExc_OverflowError, "Integer out of int32 range");
+        return -1;
+    }
+    *out = (int32_t)val;
+    return 0;
+}
+
+static int parse_u64(PyObject *obj, uint64_t *out) {
+    unsigned long long val = PyLong_AsUnsignedLongLong(obj);
+    if (val == (unsigned long long)-1 && PyErr_Occurred()) {
+        return -1;
+    }
+    *out = (uint64_t)val;
+    return 0;
+}
+
+static int parse_f64(PyObject *obj, double *out) {
+    double val = PyFloat_AsDouble(obj);
+    if (val == -1.0 && PyErr_Occurred()) {
+        return -1;
+    }
+    *out = val;
+    return 0;
+}
+
+static int parse_ptr(PyObject *obj, int required, const void **out) {
+    void *ptr = PyLong_AsVoidPtr(obj);
+    if (ptr == NULL && PyErr_Occurred()) {
+        return -1;
+    }
+    if (required && ptr == NULL) {
+        PyErr_SetString(PyExc_ValueError, "Required pointer argument is NULL");
+        return -1;
+    }
+    *out = ptr;
+    return 0;
+}
+
 static int pool_get_f64(
     buf_pool_t *pool,
     PyObject *obj,
@@ -89,8 +133,8 @@ static int pool_get_f64(
         return -1;
     }
     pool->count += 1;
-    if (v->itemsize != (Py_ssize_t)sizeof(double) || v->format == NULL ||
-        v->format[0] != 'd') {
+    if (v->ndim < 1 || v->itemsize != (Py_ssize_t)sizeof(double) ||
+        v->format == NULL || v->format[0] != 'd' || v->format[1] != '\0') {
         PyErr_SetString(
             PyExc_TypeError, "Buffer must be Fortran-contiguous float64"
         );
@@ -128,8 +172,9 @@ static int pool_get_i32(
         return -1;
     }
     pool->count += 1;
-    if (v->itemsize != 4 || v->format == NULL ||
-        (v->format[0] != 'i' && v->format[0] != 'l')) {
+    if (v->ndim < 1 || v->itemsize != 4 || v->format == NULL ||
+        (v->format[0] != 'i' && v->format[0] != 'l') ||
+        v->format[1] != '\0') {
         PyErr_SetString(
             PyExc_TypeError, "Buffer must be contiguous int32"
         );
@@ -238,9 +283,9 @@ static PyObject *py_compose_delays(
         );
         return NULL;
     }
-    int32_t n_delays = (int32_t)PyLong_AsLong(args[3]);
-    int32_t n_strata = (int32_t)PyLong_AsLong(args[4]);
-    if (PyErr_Occurred()) {
+    int32_t n_delays = 0, n_strata = 0;
+    if (parse_i32(args[3], &n_delays) != 0 ||
+        parse_i32(args[4], &n_strata) != 0) {
         return NULL;
     }
     if (n_delays < 1 || n_strata < 1) {
@@ -298,10 +343,10 @@ static PyObject *py_recurrence_simple(
         PyErr_SetString(PyExc_TypeError, "recurrence_simple takes 9 arguments");
         return NULL;
     }
-    int32_t n_hist = (int32_t)PyLong_AsLong(args[6]);
-    int32_t n_strata = (int32_t)PyLong_AsLong(args[7]);
-    int32_t n_times = (int32_t)PyLong_AsLong(args[8]);
-    if (PyErr_Occurred()) {
+    int32_t n_hist = 0, n_strata = 0, n_times = 0;
+    if (parse_i32(args[6], &n_hist) != 0 ||
+        parse_i32(args[7], &n_strata) != 0 ||
+        parse_i32(args[8], &n_times) != 0) {
         return NULL;
     }
     if (n_strata < 1 || n_times < 1 || n_hist < 0) {
@@ -353,13 +398,14 @@ static PyObject *py_recurrence_depletion(
         );
         return NULL;
     }
-    int32_t pop_ps = (int32_t)PyLong_AsLong(args[5]);
-    int32_t draw_form = (int32_t)PyLong_AsLong(args[6]);
-    double form_param = PyFloat_AsDouble(args[7]);
-    int32_t n_hist = (int32_t)PyLong_AsLong(args[11]);
-    int32_t n_strata = (int32_t)PyLong_AsLong(args[12]);
-    int32_t n_times = (int32_t)PyLong_AsLong(args[13]);
-    if (PyErr_Occurred()) {
+    int32_t pop_ps = 0, draw_form = 0, n_hist = 0, n_strata = 0, n_times = 0;
+    double form_param = 0.0;
+    if (parse_i32(args[5], &pop_ps) != 0 ||
+        parse_i32(args[6], &draw_form) != 0 ||
+        parse_f64(args[7], &form_param) != 0 ||
+        parse_i32(args[11], &n_hist) != 0 ||
+        parse_i32(args[12], &n_strata) != 0 ||
+        parse_i32(args[13], &n_times) != 0) {
         return NULL;
     }
     if (n_strata < 1 || n_times < 1 || n_hist < 0) {
@@ -414,14 +460,16 @@ static PyObject *py_convolve_fixed(
         PyErr_SetString(PyExc_TypeError, "convolve_fixed takes 11 arguments");
         return NULL;
     }
-    int32_t per_stratum = (int32_t)PyLong_AsLong(args[3]);
-    double gain_scalar = PyFloat_AsDouble(args[4]);
-    int32_t n_hist = (int32_t)PyLong_AsLong(args[6]);
-    int32_t start_time = (int32_t)PyLong_AsLong(args[7]);
-    int32_t n_strata = (int32_t)PyLong_AsLong(args[8]);
-    int32_t n_times = (int32_t)PyLong_AsLong(args[9]);
-    int32_t transpose = (int32_t)PyLong_AsLong(args[10]);
-    if (PyErr_Occurred()) {
+    int32_t per_stratum = 0, n_hist = 0, start_time = 0, n_strata = 0;
+    int32_t n_times = 0, transpose = 0;
+    double gain_scalar = 0.0;
+    if (parse_i32(args[3], &per_stratum) != 0 ||
+        parse_f64(args[4], &gain_scalar) != 0 ||
+        parse_i32(args[6], &n_hist) != 0 ||
+        parse_i32(args[7], &start_time) != 0 ||
+        parse_i32(args[8], &n_strata) != 0 ||
+        parse_i32(args[9], &n_times) != 0 ||
+        parse_i32(args[10], &transpose) != 0) {
         return NULL;
     }
     if (n_strata < 1 || n_times < 1 || start_time < 1 || n_hist < 0) {
@@ -473,15 +521,17 @@ static PyObject *py_contributions_fixed(
         );
         return NULL;
     }
-    int32_t n_in = (int32_t)PyLong_AsLong(args[2]);
-    int32_t per_stratum = (int32_t)PyLong_AsLong(args[4]);
-    double gain_scalar = PyFloat_AsDouble(args[5]);
-    int32_t n_hist = (int32_t)PyLong_AsLong(args[7]);
-    int32_t start_time = (int32_t)PyLong_AsLong(args[8]);
-    int32_t stop_time = (int32_t)PyLong_AsLong(args[9]);
-    int32_t n_strata = (int32_t)PyLong_AsLong(args[10]);
-    int32_t primary_ix = (int32_t)PyLong_AsLong(args[11]);
-    if (PyErr_Occurred()) {
+    int32_t n_in = 0, per_stratum = 0, n_hist = 0, start_time = 0;
+    int32_t stop_time = 0, n_strata = 0, primary_ix = 0;
+    double gain_scalar = 0.0;
+    if (parse_i32(args[2], &n_in) != 0 ||
+        parse_i32(args[4], &per_stratum) != 0 ||
+        parse_f64(args[5], &gain_scalar) != 0 ||
+        parse_i32(args[7], &n_hist) != 0 ||
+        parse_i32(args[8], &start_time) != 0 ||
+        parse_i32(args[9], &stop_time) != 0 ||
+        parse_i32(args[10], &n_strata) != 0 ||
+        parse_i32(args[11], &primary_ix) != 0) {
         return NULL;
     }
     int32_t ncols = primary_ix
@@ -536,30 +586,45 @@ static PyObject *py_step_particles(
     if (check_api_ready() != 0) {
         return NULL;
     }
-    if (nargs != 18) {
-        PyErr_SetString(PyExc_TypeError, "step_particles takes 18 arguments");
+    if (nargs != 20) {
+        PyErr_SetString(PyExc_TypeError, "step_particles takes 20 arguments");
         return NULL;
     }
-    const cr_kernel_t *k_ptr = (const cr_kernel_t *)PyLong_AsVoidPtr(args[0]);
-    const cr_coupling_t *c_ptr = (const cr_coupling_t *)PyLong_AsVoidPtr(args[1]);
-    const cr_modifier_t *m_ptr = (const cr_modifier_t *)PyLong_AsVoidPtr(args[2]);
-    int32_t n_mods = (int32_t)PyLong_AsLong(args[3]);
-    const cr_param_t *g_ptr = (const cr_param_t *)PyLong_AsVoidPtr(args[4]);
-    const cr_param_t *a_ptr = (const cr_param_t *)PyLong_AsVoidPtr(args[5]);
-    int32_t n_hist = (int32_t)PyLong_AsLong(args[11]);
-    int32_t hist_pp = (int32_t)PyLong_AsLong(args[12]);
-    int32_t start_time = (int32_t)PyLong_AsLong(args[14]);
-    int32_t n_strata = (int32_t)PyLong_AsLong(args[15]);
-    int32_t n_times = (int32_t)PyLong_AsLong(args[16]);
-    int32_t n_parts = (int32_t)PyLong_AsLong(args[17]);
-    if (PyErr_Occurred()) {
+    const void *k_raw = NULL, *c_raw = NULL, *m_raw = NULL;
+    const void *g_raw = NULL, *a_raw = NULL;
+    int32_t n_mods = 0, n_hist = 0, hist_pp = 0, start_time = 0;
+    int32_t n_strata = 0, n_times = 0, n_parts = 0;
+    int32_t state_len = 0, trace_rows = 0;
+    if (parse_ptr(args[0], 1, &k_raw) != 0 ||
+        parse_ptr(args[1], 1, &c_raw) != 0 ||
+        parse_ptr(args[2], 0, &m_raw) != 0 ||
+        parse_i32(args[3], &n_mods) != 0 ||
+        parse_ptr(args[4], 1, &g_raw) != 0 ||
+        parse_ptr(args[5], 0, &a_raw) != 0 ||
+        parse_i32(args[11], &n_hist) != 0 ||
+        parse_i32(args[12], &hist_pp) != 0 ||
+        parse_i32(args[14], &start_time) != 0 ||
+        parse_i32(args[15], &n_strata) != 0 ||
+        parse_i32(args[16], &n_times) != 0 ||
+        parse_i32(args[17], &n_parts) != 0 ||
+        parse_i32(args[18], &state_len) != 0 ||
+        parse_i32(args[19], &trace_rows) != 0) {
         return NULL;
     }
-    if (n_strata < 1 || n_times < 1 || n_parts < 1 || n_hist < 0) {
+    const cr_kernel_t *k_ptr = (const cr_kernel_t *)k_raw;
+    const cr_coupling_t *c_ptr = (const cr_coupling_t *)c_raw;
+    const cr_modifier_t *m_ptr = (const cr_modifier_t *)m_raw;
+    const cr_param_t *g_ptr = (const cr_param_t *)g_raw;
+    const cr_param_t *a_ptr = (const cr_param_t *)a_raw;
+    if (n_strata < 1 || n_times < 1 || n_parts < 1 || start_time < 1 ||
+        n_hist < 0 || n_mods < 0 || state_len < 0 || trace_rows < 0 ||
+        (n_mods > 0 && m_ptr == NULL)) {
         PyErr_SetString(PyExc_ValueError, "Invalid step_particles dimensions");
         return NULL;
     }
     Py_ssize_t stp = (Py_ssize_t)n_strata * n_times * n_parts;
+    Py_ssize_t st_min = (Py_ssize_t)state_len * n_parts;
+    Py_ssize_t tr_min = (Py_ssize_t)trace_rows * n_times * n_parts;
     Py_ssize_t h_min = hist_pp
         ? (Py_ssize_t)n_strata * n_hist * n_parts
         : (Py_ssize_t)n_strata * n_hist;
@@ -568,11 +633,11 @@ static PyObject *py_step_particles(
     double *out = NULL, *st_out = NULL, *pr_out = NULL, *tr_out = NULL;
     double *hist = NULL, *st_in = NULL;
     if (pool_get_f64(&pool, args[6], 1, 1, stp, &out, NULL) != 0 ||
-        pool_get_f64(&pool, args[7], 1, 0, 1, &st_out, NULL) != 0 ||
+        pool_get_f64(&pool, args[7], 1, 0, st_min, &st_out, NULL) != 0 ||
         pool_get_f64(&pool, args[8], 1, 0, stp, &pr_out, NULL) != 0 ||
-        pool_get_f64(&pool, args[9], 1, 0, 1, &tr_out, NULL) != 0 ||
+        pool_get_f64(&pool, args[9], 1, 0, tr_min, &tr_out, NULL) != 0 ||
         pool_get_f64(&pool, args[10], 0, 0, h_min, &hist, NULL) != 0 ||
-        pool_get_f64(&pool, args[13], 0, 0, 1, &st_in, NULL) != 0) {
+        pool_get_f64(&pool, args[13], 0, 0, st_min, &st_in, NULL) != 0) {
         pool_release(&pool);
         return NULL;
     }
@@ -611,49 +676,44 @@ static int parse_smc_spec(
     memset(spec, 0, sizeof(*spec));
     memset(out, 0, sizeof(*out));
 
-    spec->gi_kernel = (const cr_kernel_t *)PyLong_AsVoidPtr(
-        PyTuple_GET_ITEM(spec_ints, 0)
-    );
-    spec->coupling = (const cr_coupling_t *)PyLong_AsVoidPtr(
-        PyTuple_GET_ITEM(spec_ints, 1)
-    );
-    spec->modifiers = (const cr_modifier_t *)PyLong_AsVoidPtr(
-        PyTuple_GET_ITEM(spec_ints, 2)
-    );
-    spec->n_modifiers = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 3));
-    spec->state_len = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 4));
-    spec->n_strata = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 5));
-    spec->n_times = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 6));
-    spec->n_particles = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 7));
-    spec->n_pre_delay = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 8));
-    spec->n_delay = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 9));
-    spec->n_trunc = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 10));
-    spec->start_time = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 11));
-    spec->n_init_hist = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 12));
-    spec->n_delay_tail = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 13));
-    spec->obs_mode = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 14));
-    spec->ar_order = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 15));
-    spec->dow_len = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 16));
-    spec->start_dow = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 17));
-    spec->n_nowcast = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(spec_ints, 18));
-    spec->seed = (uint64_t)PyLong_AsUnsignedLongLong(
-        PyTuple_GET_ITEM(spec_ints, 19)
-    );
-
-    spec->sigma_global = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 0));
-    spec->sigma_local = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 1));
-    spec->dispersion = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 2));
-    spec->init_sd = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 3));
-    spec->ess_thresh = PyFloat_AsDouble(PyTuple_GET_ITEM(pf_params, 4));
-    if (PyErr_Occurred()) {
+    const void *gi_raw = NULL, *coup_raw = NULL, *mods_raw = NULL;
+    if (parse_ptr(PyTuple_GET_ITEM(spec_ints, 0), 1, &gi_raw) != 0 ||
+        parse_ptr(PyTuple_GET_ITEM(spec_ints, 1), 1, &coup_raw) != 0 ||
+        parse_ptr(PyTuple_GET_ITEM(spec_ints, 2), 0, &mods_raw) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 3), &spec->n_modifiers) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 4), &spec->state_len) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 5), &spec->n_strata) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 6), &spec->n_times) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 7), &spec->n_particles) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 8), &spec->n_pre_delay) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 9), &spec->n_delay) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 10), &spec->n_trunc) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 11), &spec->start_time) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 12), &spec->n_init_hist) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 13), &spec->n_delay_tail) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 14), &spec->obs_mode) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 15), &spec->ar_order) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 16), &spec->dow_len) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 17), &spec->start_dow) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(spec_ints, 18), &spec->n_nowcast) != 0 ||
+        parse_u64(PyTuple_GET_ITEM(spec_ints, 19), &spec->seed) != 0 ||
+        parse_f64(PyTuple_GET_ITEM(pf_params, 0), &spec->sigma_global) != 0 ||
+        parse_f64(PyTuple_GET_ITEM(pf_params, 1), &spec->sigma_local) != 0 ||
+        parse_f64(PyTuple_GET_ITEM(pf_params, 2), &spec->dispersion) != 0 ||
+        parse_f64(PyTuple_GET_ITEM(pf_params, 3), &spec->init_sd) != 0 ||
+        parse_f64(PyTuple_GET_ITEM(pf_params, 4), &spec->ess_thresh) != 0) {
         return -1;
     }
+    spec->gi_kernel = (const cr_kernel_t *)gi_raw;
+    spec->coupling = (const cr_coupling_t *)coup_raw;
+    spec->modifiers = (const cr_modifier_t *)mods_raw;
 
     int32_t S = spec->n_strata;
     int32_t T = spec->n_times;
     int32_t P = spec->n_particles;
     int32_t cap = p_cap > 0 ? p_cap : P;
     if (S < 1 || T < 1 || P < 1 || cap < P || spec->ar_order < 1 ||
+        spec->n_modifiers < 0 || (spec->n_modifiers > 0 && spec->modifiers == NULL) ||
         spec->n_delay < 1 || spec->n_pre_delay < 0 || spec->n_trunc < 0 ||
         spec->n_init_hist < 0 || spec->n_delay_tail < 0 ||
         spec->state_len < 0 || spec->dow_len < 0 || spec->n_nowcast < 0 ||
@@ -741,9 +801,19 @@ static int parse_smc_spec(
     spec->init_dtail = idtail;
     spec->mu_log_r = mulr;
 
-    Py_ssize_t l_eff_m1 = (spec->n_pre_delay > 0 ? (Py_ssize_t)spec->n_pre_delay - 1 : 0) +
+    Py_ssize_t l_eff_m1 =
+        (spec->n_pre_delay > 0 ? (Py_ssize_t)spec->n_pre_delay - 1 : 0) +
         (Py_ssize_t)spec->n_delay - 1;
-    Py_ssize_t tot_len = (Py_ssize_t)spec->n_delay_tail + (Py_ssize_t)T;
+    if (l_eff_m1 < 0) {
+        l_eff_m1 = 0;
+    }
+    Py_ssize_t tail_len = (idtail == NULL && spec->obs_mode == 0 &&
+                           spec->n_delay_tail == 0)
+        ? ((Py_ssize_t)spec->n_init_hist < l_eff_m1
+               ? (Py_ssize_t)spec->n_init_hist
+               : l_eff_m1)
+        : (Py_ssize_t)spec->n_delay_tail;
+    Py_ssize_t tot_len = tail_len + (Py_ssize_t)T;
     Py_ssize_t keep_tail = l_eff_m1 < tot_len ? l_eff_m1 : tot_len;
     if (keep_tail < 0) {
         keep_tail = 0;
@@ -845,15 +915,14 @@ static PyObject *py_run_smc2(
     memset(&out2, 0, sizeof(out2));
 
     PyObject *s2 = args[2];
-    spec2.max_particles = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 0));
-    spec2.n_param_particles = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 1));
-    spec2.n_rejuvenate = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 2));
-    spec2.proposal_mode = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 3));
-    spec2.estimate_dow = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(s2, 4));
-    spec2.min_accept_rate = PyFloat_AsDouble(PyTuple_GET_ITEM(s2, 5));
-    spec2.proposal_scale = PyFloat_AsDouble(PyTuple_GET_ITEM(s2, 6));
-    spec2.dow_prior_sd = PyFloat_AsDouble(PyTuple_GET_ITEM(s2, 7));
-    if (PyErr_Occurred()) {
+    if (parse_i32(PyTuple_GET_ITEM(s2, 0), &spec2.max_particles) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(s2, 1), &spec2.n_param_particles) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(s2, 2), &spec2.n_rejuvenate) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(s2, 3), &spec2.proposal_mode) != 0 ||
+        parse_i32(PyTuple_GET_ITEM(s2, 4), &spec2.estimate_dow) != 0 ||
+        parse_f64(PyTuple_GET_ITEM(s2, 5), &spec2.min_accept_rate) != 0 ||
+        parse_f64(PyTuple_GET_ITEM(s2, 6), &spec2.proposal_scale) != 0 ||
+        parse_f64(PyTuple_GET_ITEM(s2, 7), &spec2.dow_prior_sd) != 0) {
         return NULL;
     }
 
@@ -961,6 +1030,10 @@ static struct PyModuleDef smc_module = {
     "Thin CPython buffer-protocol bridge to libcomposablerecurrences.",
     -1,
     SmcMethods,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
 };
 
 PyMODINIT_FUNC PyInit__smc(void) {

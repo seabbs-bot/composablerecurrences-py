@@ -78,7 +78,7 @@ convention = "numpy"
 "setup.py" = ["D"]
 
 [tool.codespell]
-skip = "*.png,*.gif,*.svg,*.lock"
+skip = "*.png,*.gif,*.svg,*.lock,site,htmlcov,.venv,build,dist,.git"
 
 [tool.mypy]
 python_version = "3.10"

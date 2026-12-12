@@ -163,7 +163,7 @@ class ModDepletion:
     """Susceptible pool depletion modifier."""
 
     population: ArrayLike | float
-    form: Literal["hazard", "floor", "truncate"] = "hazard"
+    form: Literal["hazard", "floor", "truncate", "none"] = "hazard"
     form_param: float = 1.0
     n_pools: int = 1
     into_pool: int = 0
@@ -178,8 +178,23 @@ class ModRedistribute:
     """Post-draw redistribution modifier using a movement matrix or kernel."""
 
     matrix: ArrayLike
-    intensity: ArrayLike | float = 1.0
-    is_kernel: bool = False
+    intensity: ArrayLike | float | None = None
+    is_kernel: bool | None = None
+
+    def __post_init__(self) -> None:
+        """Validate intensity and kernel-mode consistency."""
+        if self.is_kernel is False and self.intensity is not None:
+            raise ValueError(
+                "intensity cannot be provided when is_kernel=False"
+            )
+        isk = (
+            self.is_kernel
+            if self.is_kernel is not None
+            else (self.intensity is not None)
+        )
+        object.__setattr__(self, "is_kernel", bool(isk))
+        if isk and self.intensity is None:
+            object.__setattr__(self, "intensity", 1.0)
 
 
 @dataclass(frozen=True)
@@ -246,23 +261,21 @@ def pack_param(
                 CR_PARAM_PARTICLE_STRATA_TIME, 0, 0.0, _dbl_ptr(arr, keep)
             )
     if arr.ndim == 1:
-        if per_stratum is True or (
-            per_stratum is None
-            and arr.shape[0] == n_strata
-            and n_strata != n_times
-        ):
+        if per_stratum is True:
             if arr.shape[0] != n_strata:
                 raise ValueError(
                     f"Per-stratum length {arr.shape[0]} != S={n_strata}"
                 )
             return CrParam(CR_PARAM_PER_STRATUM, 0, 0.0, _dbl_ptr(arr, keep))
-        if arr.shape[0] == n_strata and arr.shape[0] != n_times:
+        if per_stratum is None and n_strata > 1 and arr.shape[0] == n_strata:
             return CrParam(CR_PARAM_PER_STRATUM, 0, 0.0, _dbl_ptr(arr, keep))
-        if arr.shape[0] < n_times:
-            raise ValueError(
-                f"Time-varying parameter length {arr.shape[0]} < T={n_times}"
-            )
-        return CrParam(CR_PARAM_TIME_VARYING, 0, 0.0, _dbl_ptr(arr, keep))
+        if arr.shape[0] >= n_times:
+            return CrParam(CR_PARAM_TIME_VARYING, 0, 0.0, _dbl_ptr(arr, keep))
+        if per_stratum is None and arr.shape[0] == n_strata:
+            return CrParam(CR_PARAM_PER_STRATUM, 0, 0.0, _dbl_ptr(arr, keep))
+        raise ValueError(
+            f"Time-varying parameter length {arr.shape[0]} < T={n_times}"
+        )
     if arr.ndim == 2:
         if arr.shape[0] != n_strata or arr.shape[1] < n_times:
             raise ValueError(
@@ -473,7 +486,12 @@ def pack_modifiers(
                     f"Redistribute matrix shape {mat.shape} != "
                     f"({n_strata}, {n_strata})"
                 )
-            p1 = pack_param(mod.intensity, n_strata, n_times, keep=keep)
+            isk = bool(mod.is_kernel) or (mod.intensity is not None)
+            if isk:
+                intensity = 1.0 if mod.intensity is None else mod.intensity
+                p1 = pack_param(intensity, n_strata, n_times, keep=keep)
+            else:
+                p1 = CrParam(CR_PARAM_SCALAR, 0, 0.0, None)
             c_mods[idx] = CrModifier(
                 kind=CR_MOD_REDISTRIBUTE,
                 n_pools=0,
@@ -482,7 +500,7 @@ def pack_modifiers(
                 queue_overflow=0,
                 n_flows=0,
                 n_groups=0,
-                is_kernel=1 if mod.is_kernel else 0,
+                is_kernel=1 if isk else 0,
                 form_param=0.0,
                 param1=p1,
                 param2=CrParam(CR_PARAM_SCALAR, 0, 0.0, None),

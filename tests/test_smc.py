@@ -460,3 +460,164 @@ def test_smc2_proposal_modes() -> None:
             delay=sim["delay"],
             proposal="unknown",  # type: ignore[arg-type]
         )
+
+
+def test_update_single_step_validation_and_spec_replace() -> None:
+    sim = _simulate_two_strata(seed=501, n_days=16)
+    trunc_pmf = np.array([0.5, 0.5])
+    fit = cr.smc(
+        sim["cases"][:, :12],
+        gi=sim["gi"],
+        delay=sim["delay"],
+        truncation=trunc_pmf,
+        n_particles=48,
+        mixing=sim["mix"],
+        r0=[1.4, 1.2],
+        history=sim["seed"],
+        nowcast_draws=12,
+        seed=61,
+    )
+    with pytest.raises(ValueError, match="cases"):
+        fit.update(sim["tri"][:, :, :4], obs_type="triangle")
+
+    # 1D length-S single-step update when S > 1
+    new_trunc = np.array([0.4, 0.4, 0.2])
+    upd1 = fit.update(
+        sim["cases"][:, 12],
+        truncation=new_trunc,
+        nowcast_draws=8,
+        seed=62,
+    )
+    assert upd1.n_times == 13
+    assert upd1.obs_tri is None
+    assert upd1.spec.nowcast_draws == 8
+    assert upd1.spec.trunc_w is not None
+    np.testing.assert_allclose(upd1.spec.trunc_w, new_trunc)
+
+    upd2 = upd1.update(sim["cases"][:, 13:15], truncation=None, seed=63)
+    assert upd2.n_times == 15
+    assert upd2.spec.trunc_w is None
+
+    # Updating a triangle fit clears obs_tri and keeps obs_mode=0
+    fit_tri = cr.smc(
+        sim["tri"][:, :, :12],
+        gi=sim["gi"],
+        delay=sim["delay"],
+        obs_type="triangle",
+        n_particles=48,
+        mixing=sim["mix"],
+        r0=[1.4, 1.2],
+        history=sim["seed"],
+        seed=64,
+    )
+    upd_tri = fit_tri.update(sim["cases"][:, 12:14], seed=65)
+    assert upd_tri.obs_mode == 0
+    assert upd_tri.obs_tri is None
+
+
+def test_delay_spec_tuple_array_list_and_ambiguous_nested_list() -> None:
+    sim = _simulate_two_strata(seed=601, n_days=14)
+    d1 = [0.3, 0.7]
+    d2 = [0.5, 0.5]
+
+    fit_tuple = cr.smc(
+        sim["cases"],
+        gi=sim["gi"],
+        delay=(d1, d2),
+        n_particles=32,
+        mixing=sim["mix"],
+        r0=[1.4, 1.2],
+        seed=71,
+    )
+    assert fit_tuple.spec.pre_delay_w is not None
+
+    fit_arr_list = cr.smc(
+        sim["cases"],
+        gi=sim["gi"],
+        delay=[np.array(d1), np.array(d2)],
+        n_particles=32,
+        mixing=sim["mix"],
+        r0=[1.4, 1.2],
+        seed=72,
+    )
+    assert fit_arr_list.spec.pre_delay_w is not None
+
+    fit_unequal = cr.smc(
+        sim["cases"],
+        gi=sim["gi"],
+        delay=[[0.2, 0.5, 0.3], d2],
+        n_particles=32,
+        mixing=sim["mix"],
+        r0=[1.4, 1.2],
+        seed=73,
+    )
+    assert fit_unequal.spec.pre_delay_w is not None
+
+    fit_mat = cr.smc(
+        sim["cases"],
+        gi=sim["gi"],
+        delay=np.array([d1, d2]),
+        n_particles=32,
+        mixing=sim["mix"],
+        r0=[1.4, 1.2],
+        seed=74,
+    )
+    assert fit_mat.spec.pre_delay_w is None
+
+    with pytest.raises(ValueError, match="Ambiguous 2D list delay"):
+        cr.smc(
+            sim["cases"],
+            gi=sim["gi"],
+            delay=[d1, d2],
+            n_particles=32,
+            mixing=sim["mix"],
+            r0=[1.4, 1.2],
+            seed=75,
+        )
+
+
+def test_dow_non_multiple_updates_smc2_week_effect_and_theta_fallback() -> None:
+    sim = _simulate_two_strata(seed=701, n_days=20)
+    dow_w = np.array([1.2, 1.1, 1.0, 1.0, 1.0, 0.9, 0.8])
+    fit = cr.smc(
+        sim["cases"][0, :10],
+        gi=sim["gi"],
+        delay=sim["delay"],
+        dow_effect=dow_w,
+        start_dow=3,
+        n_particles=40,
+        r0=1.35,
+        seed=81,
+    )
+    upd1 = fit.update(sim["cases"][0, 10:15], seed=82)
+    upd2 = upd1.update(sim["cases"][0, 15:20], seed=83)
+    assert upd2.n_times == 20
+    assert upd2.spec.start_dow == 3
+
+    fit2 = cr.smc2(
+        sim["cases"][:, :15],
+        gi=sim["gi"],
+        delay=sim["delay"],
+        week_effect=True,
+        week_length=5,
+        start_dow=2,
+        n_particles=40,
+        max_particles=40,
+        n_param_particles=12,
+        n_rejuvenate=1,
+        mixing=sim["mix"],
+        r0=[1.4, 1.2],
+        seed=84,
+    )
+    assert fit2.spec.dow_w is not None
+    upd_w = fit2.update(sim["cases"][:, 15:19], seed=85)
+    assert upd_w.n_times == 19
+    assert np.isfinite(upd_w.log_likelihood)
+
+    from composablerecurrences.smc import _sample_theta_init
+
+    rng = np.random.default_rng(1)
+    lo = np.array([0.01, 0.0, -0.95, -0.95, -0.95, -0.95, 2.0])
+    hi = np.array([0.1, 0.1, 0.95, 0.95, 0.95, 0.95, 10.0])
+    th = _sample_theta_init(rng, lo, hi, ar_order=4, m_outer=8)
+    assert th.shape == (7, 8)

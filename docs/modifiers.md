@@ -27,7 +27,7 @@ depletion_stage = cr.ModDepletion(
     form="hazard",
     n_pools=2,
     flows=[cr.Flow(from_pool=2, to_pool=1, demand=0.04, form="share")],
-    init_pools=np.array([[3950.0, 2460.0], [50.0, 40.0]]),
+    init_pools=np.array([[3950.0, 50.0], [2460.0, 40.0]]),
 )
 feedback_stage = cr.ModRecentExp(
     weights=[0.4, 0.3, 0.2, 0.1],

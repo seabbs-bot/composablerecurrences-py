@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ctypes
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Any, Final, Literal
 
 import numpy as np
@@ -43,7 +44,12 @@ _PROPOSAL_CODES: Final[dict[str, int]] = {
     "rw_diag": CR_PROPOSAL_RW_DIAG,
 }
 
-_UNSET: Final[object] = object()
+
+class _Unset(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET: Final = _Unset.UNSET
 
 
 def _theta_names(ar_order: int) -> tuple[str, ...]:
@@ -166,7 +172,7 @@ class SmcFit:
         *,
         obs_type: Literal["cases", "triangle"] = "cases",
         imports: ArrayLike | None = None,
-        truncation: ArrayLike | object | None = _UNSET,
+        truncation: ArrayLike | _Unset | None = _UNSET,
         nowcast_draws: int | None = None,
         seed: int | None = None,
     ) -> SmcFit:
@@ -305,25 +311,53 @@ def _parse_delay(
     return mat
 
 
+def _is_nested_numeric_matrix(delay: object) -> bool:
+    if not isinstance(delay, list) or len(delay) == 0:
+        return False
+    if not all(isinstance(row, list) and len(row) > 0 for row in delay):
+        return False
+    row_len = len(delay[0])
+    if not all(len(row) == row_len for row in delay):
+        return False
+    return all(
+        isinstance(item, int | float | np.number) and not isinstance(item, bool)
+        for row in delay
+        for item in row
+    )
+
+
 def _parse_delay_spec(
     delay: ArrayLike | Sequence[ArrayLike],
     n_strata: int,
     obs_mode: int,
     obs_tri: NDArray[np.float64] | None,
 ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64]]:
-    if (
-        isinstance(delay, list | tuple)
-        and len(delay) >= 1
-        and np.ndim(delay[0]) >= 1
-    ):
-        if len(delay) == 1:
-            return None, _parse_delay(delay[0], n_strata, obs_mode, obs_tri)
-        delay_w = _parse_delay(delay[-1], n_strata, obs_mode, obs_tri)
-        if len(delay) == 2:
-            pre_delay_w = _parse_delay(delay[0], n_strata, 0, None)
-        else:
-            pre_delay_w = compose_delays(delay[:-1], n_strata=n_strata)
-        return pre_delay_w, delay_w
+    if isinstance(delay, tuple | list):
+        stages: list[ArrayLike] = list(delay)
+        if stages and all(np.ndim(stage) >= 1 for stage in stages):
+            if (
+                isinstance(delay, list)
+                and _is_nested_numeric_matrix(delay)
+                and len(stages) == n_strata
+                and n_strata > 1
+            ):
+                n_cols = len(delay[0]) if isinstance(delay[0], list) else 0
+                raise ValueError(
+                    f"Ambiguous 2D list delay of shape ({len(stages)}, "
+                    f"{n_cols}) for S={n_strata}: pass a NumPy array for "
+                    "per-stratum delays, or a tuple of stage vectors for a "
+                    "delay chain"
+                )
+            if len(stages) == 1:
+                return None, _parse_delay(
+                    stages[0], n_strata, obs_mode, obs_tri
+                )
+            delay_w = _parse_delay(stages[-1], n_strata, obs_mode, obs_tri)
+            if len(stages) == 2:
+                pre_delay_w = _parse_delay(stages[0], n_strata, 0, None)
+            else:
+                pre_delay_w = compose_delays(stages[:-1], n_strata=n_strata)
+            return pre_delay_w, delay_w
     return None, _parse_delay(delay, n_strata, obs_mode, obs_tri)
 
 
@@ -1089,6 +1123,8 @@ def _sample_theta_init(
 ) -> NDArray[np.float64]:
     d_core = 3 + ar_order
     th_init = np.empty((d_core, m_outer), dtype=np.float64, order="F")
+    zero_pt = np.clip(0.0, lo[2 : 2 + ar_order], hi[2 : 2 + ar_order])
+    has_fallback = _ar_is_stable(zero_pt)
     for m in range(m_outer):
         for _ in range(1000):
             cand = lo + rng.random(d_core) * (hi - lo)
@@ -1096,9 +1132,15 @@ def _sample_theta_init(
                 th_init[:, m] = cand
                 break
         else:
-            raise ValueError(
-                "Could not sample stationary AR(p) vector within prior bounds"
-            )
+            if has_fallback:
+                cand = lo + rng.random(d_core) * (hi - lo)
+                cand[2 : 2 + ar_order] = zero_pt
+                th_init[:, m] = cand
+            else:
+                raise ValueError(
+                    "Could not sample stationary AR(p) vector within prior "
+                    "bounds"
+                )
     return th_init
 
 
@@ -1296,14 +1338,22 @@ def smc2(
     )
 
     th_mean = np.mean(th_out, axis=1)
+    fallback_idx: int | None = None
     if not _ar_is_stable(th_mean[2 : 2 + arp]):
-        th_mean = th_out[:, int(np.argmax(ll_m_out))]
+        fallback_idx = int(np.argmax(ll_m_out))
+        th_mean = th_out[:, fallback_idx]
     phi_spec = np.asfortranarray(th_mean[2 : 2 + arp], dtype=np.float64)
-    dow_spec = (
-        np.asfortranarray(np.mean(dow_out, axis=1), dtype=np.float64)
-        if dow_out is not None
-        else prep["dow_w"]
-    )
+    if dow_out is not None:
+        dow_vec = (
+            dow_out[:, fallback_idx]
+            if fallback_idx is not None
+            else np.mean(dow_out, axis=1)
+        )
+        dow_spec: NDArray[np.float64] | None = np.asfortranarray(
+            dow_vec, dtype=np.float64
+        )
+    else:
+        dow_spec = prep["dow_w"]
     spec = SmcSpec(
         gi=prep["gi"],
         delay_w=prep["delay_w"],
@@ -1355,13 +1405,36 @@ def smc2(
     )
 
 
+def _parse_update_cases(
+    new_observations: ArrayLike, n_strata: int
+) -> tuple[int, NDArray[np.float64]]:
+    arr = as_f64(new_observations)
+    _validate_nonneg_nan_ok(arr, "new_observations")
+    if arr.ndim == 2:
+        if arr.shape[0] != n_strata or arr.shape[1] < 1:
+            raise ValueError(
+                f"new_observations shape {arr.shape} != ({n_strata}, T_new)"
+            )
+        return int(arr.shape[1]), arr
+    if arr.ndim == 1:
+        if n_strata > 1 and arr.size == n_strata:
+            return 1, np.asfortranarray(arr.reshape(n_strata, 1))
+        if n_strata == 1 and arr.size >= 1:
+            return int(arr.size), np.asfortranarray(arr.reshape(1, -1))
+        raise ValueError(
+            f"Supply new_observations as a ({n_strata}, T_new) matrix or "
+            f"length-{n_strata} single-step vector for {n_strata} strata"
+        )
+    raise ValueError(f"new_observations must be 1D or 2D, got {arr.ndim}D")
+
+
 def update(
     fit: SmcFit,
     new_observations: ArrayLike,
     *,
     obs_type: Literal["cases", "triangle"] = "cases",
     imports: ArrayLike | None = None,
-    truncation: ArrayLike | object | None = _UNSET,
+    truncation: ArrayLike | _Unset | None = _UNSET,
     nowcast_draws: int | None = None,
     seed: int | None = None,
 ) -> SmcFit:
@@ -1374,24 +1447,22 @@ def update(
     get_lib()
     if not isinstance(fit, SmcFit):
         raise TypeError("fit must be an SmcFit instance")
+    if obs_type != "cases":
+        raise ValueError(
+            "Incremental update() only supports obs_type='cases'; refit with "
+            "smc() for updated reporting triangles"
+        )
     ms = fit.spec
     n_nc = ms.nowcast_draws if nowcast_draws is None else int(nowcast_draws)
     if n_nc < 0:
         raise ValueError("nowcast_draws must be >= 0")
 
-    obs_mode, n_strata, t_new, new_cases, new_tri = _parse_observations(
-        new_observations, obs_type
-    )
-    if n_strata != fit.n_strata:
-        raise ValueError(
-            f"new_observations has {n_strata} strata, expected {fit.n_strata}"
-        )
+    n_strata = fit.n_strata
+    t_new, new_cases = _parse_update_cases(new_observations, n_strata)
 
-    trunc_arg: ArrayLike | None
-    if truncation is _UNSET:
-        trunc_arg = ms.trunc_w if obs_mode == 0 else None
-    else:
-        trunc_arg = truncation
+    trunc_arg: ArrayLike | None = (
+        ms.trunc_w if isinstance(truncation, _Unset) else truncation
+    )
 
     start_next = fit.n_times + 1
     next_start_dow = (
@@ -1406,14 +1477,11 @@ def update(
         )
         imp_pad = np.asfortranarray(np.concatenate((zeros, imp_new), axis=1))
 
-    obs_arg: NDArray[np.float64] = (
-        new_cases if obs_mode == 0 else new_tri  # type: ignore[assignment]
-    )
     prep = _prepare_pf_inputs(
-        observations=obs_arg,
+        observations=new_cases,
         gi=ms.gi,
         delay=ms.delay_w,
-        obs_type=obs_type,
+        obs_type="cases",
         n_particles=fit.n_particles,
         mixing=ms.coupling,
         population=ms.population,
@@ -1466,12 +1534,17 @@ def update(
         np.concatenate((fit.reported_draws, out_bufs[3]), axis=1)
     )
     comb_ess = np.concatenate((fit.ess, out_bufs[0]))
-    if fit.obs_cases is not None and new_cases is not None:
-        comb_cases: NDArray[np.float64] | None = np.asfortranarray(
-            np.concatenate((fit.obs_cases, new_cases), axis=1)
-        )
-    else:
-        comb_cases = fit.obs_cases
+    comb_cases: NDArray[np.float64] | None = (
+        np.asfortranarray(np.concatenate((fit.obs_cases, new_cases), axis=1))
+        if fit.obs_cases is not None
+        else None
+    )
+    new_spec = replace(
+        ms,
+        trunc_w=prep["trunc_w"],
+        nowcast_draws=n_nc,
+        seed=use_seed,
+    )
 
     return SmcFit(
         log_likelihood=float(fit.log_likelihood + step_ll),
@@ -1486,8 +1559,8 @@ def update(
         n_strata=fit.n_strata,
         n_times=fit.n_times + t_new,
         n_particles=fit.n_particles,
-        obs_mode=obs_mode,
+        obs_mode=0,
         obs_cases=comb_cases,
-        obs_tri=new_tri if obs_mode == 1 else fit.obs_tri,
-        spec=ms,
+        obs_tri=None,
+        spec=new_spec,
     )

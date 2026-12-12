@@ -134,6 +134,9 @@ obs_full = np.where(
     exp_full > 0.0, rng.negative_binomial(15.0, nb_p), 0
 ).astype(np.float64)
 obs_tri = cr.table_contributions(obs_full, stop=40)
+lag_idx = np.arange(delay.size)[:, None]
+day_idx = np.arange(40)[None, :]
+obs_tri[:, day_idx + lag_idx >= 40] = np.nan
 ```
 
 </details>

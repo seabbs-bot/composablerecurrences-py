@@ -166,7 +166,22 @@ for s in range(2):
 When sequential daily totals arrive, `fit.update` extends the terminal particle state without replaying earlier days.
 
 ```python
-fit_updated = fit_naive.update(partial_cases[:, -2:])
+fit_part = cr.smc(
+    partial_cases[:, :26],
+    gi=gi,
+    delay=delay,
+    obs_type="cases",
+    n_particles=120,
+    sigma_global=0.04,
+    sigma_local=0.08,
+    phi=0.96,
+    mixing=mix,
+    r0=[1.45, 1.25],
+    history=seed_hist,
+    nowcast_draws=0,
+    seed=2026,
+)
+fit_updated = fit_part.update(partial_cases[:, 26:])
 ```
 
 ## Learning more

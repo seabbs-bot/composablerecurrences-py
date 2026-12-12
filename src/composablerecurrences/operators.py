@@ -105,8 +105,12 @@ def mixing_matrix(
             np.fill_diagonal(off, 0.0)
         else:
             w = np.asarray(weights, dtype=np.float64)
-            if w.shape != (n_strata,) or np.any(w <= 0.0):
-                raise ValueError("weights must have positive length n_strata")
+            if (
+                w.shape != (n_strata,)
+                or np.any(~np.isfinite(w))
+                or np.any(w <= 0.0)
+            ):
+                raise ValueError("weights must have finite positive length S")
             off = np.tile(w, (n_strata, 1))
             np.fill_diagonal(off, 0.0)
             off = off / off.sum(axis=1, keepdims=True)
@@ -120,8 +124,12 @@ def mixing_matrix(
         if weights is None:
             raise ValueError("weights are required for mixing='population'")
         w = np.asarray(weights, dtype=np.float64)
-        if w.shape != (n_strata,) or np.any(w <= 0.0):
-            raise ValueError("weights must have positive length n_strata")
+        if (
+            w.shape != (n_strata,)
+            or np.any(~np.isfinite(w))
+            or np.any(w <= 0.0)
+        ):
+            raise ValueError("weights must have finite positive length S")
         w = w / w.sum()
         return np.asfortranarray(np.tile(w, (n_strata, 1)))
     raise ValueError(f"Unknown mixing mode: {mixing!r}")
@@ -337,7 +345,7 @@ def recurrence_depletion(
 
 def recurrence(
     kernel: Kernel | ArrayLike,
-    gain: ArrayLike | float = 1.0,
+    gain: ArrayLike | float | None = 1.0,
     *,
     add: ArrayLike | float | None = None,
     history: ArrayLike | None = None,
@@ -355,10 +363,12 @@ def recurrence(
     lib = get_lib()
     keep: list[Any] = []
     if n_strata is None:
-        if history is not None and np.ndim(history) == 2:
-            n_strata = int(np.asarray(history).shape[0])
-        elif np.ndim(gain) == 2:
+        if gain is not None and np.ndim(gain) == 2:
             n_strata = int(np.asarray(gain).shape[0])
+        elif add is not None and np.ndim(add) == 2:
+            n_strata = int(np.asarray(add).shape[0])
+        elif history is not None and np.ndim(history) == 2:
+            n_strata = int(np.asarray(history).shape[0])
         elif coupling is not None:
             n_strata = _coupling_n_strata(coupling)
         else:
@@ -366,9 +376,9 @@ def recurrence(
     S = int(n_strata)
 
     if n_times is None:
-        if np.ndim(gain) == 2:
+        if gain is not None and np.ndim(gain) == 2:
             T = int(np.asarray(gain).shape[1]) - int(start) + 1
-        elif np.ndim(gain) == 1 and S == 1:
+        elif gain is not None and np.ndim(gain) == 1 and S == 1:
             T = int(np.asarray(gain).shape[0]) - int(start) + 1
         elif add is not None and np.ndim(add) >= 1:
             T = int(np.asarray(add).shape[-1]) - int(start) + 1
@@ -442,7 +452,7 @@ def recurrence(
 
 def step_particles(
     kernel: Kernel | ArrayLike,
-    gain: ArrayLike | float = 1.0,
+    gain: ArrayLike | float | None = 1.0,
     *,
     add: ArrayLike | float | None = None,
     history: ArrayLike | None = None,
@@ -462,12 +472,14 @@ def step_particles(
     get_lib()
     keep: list[Any] = []
     if n_strata is None:
-        if state is not None and np.ndim(state) == 2:
-            n_strata = 1 if coupling is None else _coupling_n_strata(coupling)
-        elif np.ndim(gain) >= 2:
-            n_strata = int(np.asarray(gain).shape[0])
+        if history is not None and np.ndim(history) >= 2:
+            n_strata = int(np.asarray(history).shape[0])
         elif coupling is not None:
             n_strata = _coupling_n_strata(coupling)
+        elif gain is not None and np.ndim(gain) >= 2:
+            n_strata = int(np.asarray(gain).shape[0])
+        elif add is not None and np.ndim(add) >= 2:
+            n_strata = int(np.asarray(add).shape[0])
         else:
             n_strata = 1
     S = int(n_strata)
@@ -476,8 +488,12 @@ def step_particles(
     if n_particles is None:
         if state is not None and np.ndim(state) == 2:
             n_particles = int(np.asarray(state).shape[1])
-        elif np.ndim(gain) >= 1:
+        elif history is not None and np.ndim(history) == 3:
+            n_particles = int(np.asarray(history).shape[2])
+        elif gain is not None and np.ndim(gain) >= 1:
             n_particles = int(np.asarray(gain).shape[-1])
+        elif add is not None and np.ndim(add) >= 1:
+            n_particles = int(np.asarray(add).shape[-1])
         else:
             raise ValueError(
                 "Specify n_particles when gain/state is not particle-indexed"
@@ -561,6 +577,8 @@ def step_particles(
         S,
         T,
         P,
+        st_len,
+        tr_rows,
     )
     res: dict[str, NDArray[np.float64]] = {"values": out_ret}
     if st_out is not None:
@@ -575,7 +593,7 @@ def step_particles(
 def convolve(
     x: ArrayLike,
     kernel: Kernel | ArrayLike,
-    gain: ArrayLike | float = 1.0,
+    gain: ArrayLike | float | None = 1.0,
     history: ArrayLike | None = None,
     start: int = 1,
     n_times: int | None = None,
@@ -583,7 +601,7 @@ def convolve(
     *,
     out: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
-    """Discrete delay convolution (lag 0 first) or forward-reading transpose."""
+    """Compute discrete delay convolution (lag 0 first) or its transpose."""
     lib = get_lib()
     x_arr = as_f64(x)
     is_1d = x_arr.ndim == 1
@@ -607,7 +625,7 @@ def convolve(
         if isinstance(kernel, Kernel)
         else np.ndim(kernel) == 1
     )
-    if is_fixed and np.ndim(gain) == 0:
+    if is_fixed and gain is not None and np.ndim(gain) == 0:
         if isinstance(kernel, Kernel):
             k_arr = as_f64(kernel.weights)
             ps = 1 if kernel.per_stratum else 0
@@ -663,7 +681,7 @@ def convolve(
 def contributions(
     x: ArrayLike,
     kernel: Kernel | ArrayLike,
-    gain: ArrayLike | float = 1.0,
+    gain: ArrayLike | float | None = 1.0,
     history: ArrayLike | None = None,
     start: int = 1,
     stop: int | None = None,
@@ -671,7 +689,7 @@ def contributions(
     *,
     out: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
-    """Lag-by-lag expected reporting triangle or output-time contributions."""
+    """Compute lag-by-lag reporting triangles or output-time contributions."""
     lib = get_lib()
     x_arr = as_f64(x)
     is_1d = x_arr.ndim == 1
@@ -679,14 +697,28 @@ def contributions(
     if x_mat.ndim != 2:
         raise ValueError(f"x must be 1D or 2D, got shape {x_arr.shape}")
     S, n_in = x_mat.shape
+    start_i = int(start)
     stop_i = n_in if stop is None else int(stop)
+    if n_in < 1:
+        raise ValueError("x must be non-empty")
+    if start_i < 1:
+        raise ValueError(f"start must be >= 1, got {start_i}")
+    if stop_i < start_i:
+        raise ValueError(f"stop ({stop_i}) must be >= start ({start_i})")
+    if indexing not in ("primary", "secondary"):
+        raise ValueError(
+            f"indexing must be 'primary' or 'secondary', got {indexing!r}"
+        )
+    is_pri = 1 if indexing == "primary" else 0
+    if is_pri and n_in < start_i:
+        raise ValueError(
+            f"x length ({n_in}) must be >= start ({start_i}) for primary "
+            "indexing"
+        )
 
     hist_mat, n_hist = _infer_strata_history(history, S)
-    is_pri = 1 if indexing == "primary" else 0
     ncols = (
-        (min(stop_i, n_in) - int(start) + 1)
-        if is_pri
-        else (stop_i - int(start) + 1)
+        (min(stop_i, n_in) - start_i + 1) if is_pri else (stop_i - start_i + 1)
     )
 
     is_fixed = (
@@ -694,7 +726,7 @@ def contributions(
         if isinstance(kernel, Kernel)
         else np.ndim(kernel) == 1
     )
-    if is_fixed and np.ndim(gain) == 0:
+    if is_fixed and gain is not None and np.ndim(gain) == 0:
         if isinstance(kernel, Kernel):
             k_arr = as_f64(kernel.weights)
             ps = 1 if kernel.per_stratum else 0
@@ -760,7 +792,7 @@ def table_contributions(
     start: int = 1,
     stop: int | None = None,
 ) -> NDArray[np.float64]:
-    """Right-truncate a reporting triangle at assessment time ``stop``."""
+    """Truncate a reporting triangle at assessment time ``stop``."""
     lib = get_lib()
     keep: list[Any] = []
     t_arr = as_f64(table)
@@ -773,8 +805,19 @@ def table_contributions(
     if t_3d.ndim != 3:
         raise ValueError(f"table must be 2D or 3D, got shape {t_arr.shape}")
     S, n_lags, n_in = t_3d.shape
+    start_i = int(start)
     stop_i = n_in if stop is None else int(stop)
-    ncols = min(stop_i, n_in) - int(start) + 1
+    if n_lags < 1 or n_in < 1:
+        raise ValueError("table must have positive lag and time dimensions")
+    if start_i < 1:
+        raise ValueError(f"start must be >= 1, got {start_i}")
+    if stop_i < start_i:
+        raise ValueError(f"stop ({stop_i}) must be >= start ({start_i})")
+    if n_in < start_i:
+        raise ValueError(
+            f"table time dimension ({n_in}) must be >= start ({start_i})"
+        )
+    ncols = min(stop_i, n_in) - start_i + 1
 
     out = np.empty((S, n_lags, ncols), dtype=np.float64, order="F")
     st = int(
