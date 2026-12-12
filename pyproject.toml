@@ -35,12 +35,13 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://seabbs-bot.github.io/composablerecurrences-py/"
-Repository = "https://github.com/seabbs-bot/composablerecurrences-py"
-Issues = "https://github.com/seabbs-bot/composablerecurrences-py/issues"
+Homepage = "https://seabbs.github.io/composablerecurrences-py/"
+Repository = "https://github.com/seabbs/composablerecurrences-py"
+Issues = "https://github.com/seabbs/composablerecurrences-py/issues"
 
 [dependency-groups]
 dev = [
+    "codespell>=2.3",
     "mypy>=1.11",
     "pytest>=8.0",
     "pytest-cov>=5.0",
@@ -66,16 +67,23 @@ line-length = 80
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "W", "RUF"]
+select = ["E", "F", "I", "UP", "B", "SIM", "W", "RUF", "C4", "NPY", "D", "PT"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["D"]
+"scripts/**/*.py" = ["D"]
+"setup.py" = ["D"]
+
+[tool.codespell]
+skip = "*.png,*.gif,*.svg,*.lock,site,htmlcov,.venv,build,dist,.git"
 
 [tool.mypy]
 python_version = "3.10"
 strict = true
 warn_unused_configs = true
-
-[[tool.mypy.overrides]]
-module = ["composablerecurrences._smc"]
-ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

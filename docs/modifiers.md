@@ -5,7 +5,7 @@ The general `recurrence` operator executes an ordered pipeline of compiled C mod
 !!! tip "Full flexibility in Julia and companion R package"
     `composablerecurrences` exposes the precompiled modifier stages from [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
     Use [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org) directly in Julia to write custom modifiers and couplings, differentiate through pipelines with automatic differentiation, run on GPUs or Reactant, and integrate with `Turing.jl` and [`EpiAware`](https://epiaware.org).
-    The companion R package [`composablerecurrences`](https://seabbs-bot.github.io/composablerecurrences/) exposes the same precompiled modifier stages in R.
+    The companion R package [`composablerecurrences`](https://seabbs.github.io/composablerecurrences/) exposes the same precompiled modifier stages in R.
 
 ![Composing modifier stages at identical base R_t](assets/modifiers.png)
 
@@ -27,7 +27,7 @@ depletion_stage = cr.ModDepletion(
     form="hazard",
     n_pools=2,
     flows=[cr.Flow(from_pool=2, to_pool=1, demand=0.04, form="share")],
-    init_pools=np.array([[3950.0, 2460.0], [50.0, 40.0]]),
+    init_pools=np.array([[3950.0, 50.0], [2460.0, 40.0]]),
 )
 feedback_stage = cr.ModRecentExp(
     weights=[0.4, 0.3, 0.2, 0.1],

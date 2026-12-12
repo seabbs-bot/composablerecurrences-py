@@ -2,11 +2,11 @@
 
 ![composablerecurrences logo](assets/logo.svg){ align=right width=140 }
 
-[![CI](https://github.com/seabbs-bot/composablerecurrences-py/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/seabbs-bot/composablerecurrences-py/actions/workflows/ci.yaml)
-[![Docs](https://github.com/seabbs-bot/composablerecurrences-py/actions/workflows/docs.yaml/badge.svg?branch=main)](https://seabbs-bot.github.io/composablerecurrences-py/)
-[![R package](https://img.shields.io/badge/R-composablerecurrences-1f6feb)](https://seabbs-bot.github.io/composablerecurrences/)
+[![CI](https://github.com/seabbs/composablerecurrences-py/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/seabbs/composablerecurrences-py/actions/workflows/ci.yaml)
+[![Docs](https://github.com/seabbs/composablerecurrences-py/actions/workflows/docs.yaml/badge.svg?branch=main)](https://seabbs.github.io/composablerecurrences-py/)
+[![R package](https://img.shields.io/badge/R-composablerecurrences-1f6feb)](https://seabbs.github.io/composablerecurrences/)
 [![Julia package](https://img.shields.io/badge/Julia-ComposableRecurrences.jl-9558B2)](https://composablerecurrences.epiaware.org)
-[![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/seabbs-bot/composablerecurrences-py/blob/main/LICENSE)
+[![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/seabbs/composablerecurrences-py/blob/main/LICENSE)
 
 Composable recurrences, reporting triangles, and real-time sequential Monte Carlo inference in Python.
 
@@ -14,10 +14,10 @@ Composable recurrences, reporting triangles, and real-time sequential Monte Carl
 
 - Many infectious disease models combine discrete-time recurrences, where each step depends on earlier values, with convolutions, where a delay spreads one series into another.
 - Instead of writing custom loops for each variant, `composablerecurrences` provides composable operators for multi-strata mixing, susceptible depletion, vaccination and waning flows, and cohort or report-time delays.
-- It computes right-truncated reporting triangles and runs a C99 sequential Monte Carlo taster (`smc()`, `smc2()`, and `update()`) for joint multi-location $R_t$ estimation, online updating, and real-time nowcasting.
+- It computes right-truncated reporting triangles and runs a compiled sequential Monte Carlo taster (`smc()`, `smc2()`, and `update()`) for joint multi-location $R_t$ estimation, online updating, and real-time nowcasting.
 - All operators call the prebuilt `libcomposablerecurrences` shared library compiled from [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org) and cached automatically on first use, so no Julia installation is needed.
 - For full flexibility, use [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org) directly in Julia to write custom modifiers and couplings, differentiate models with automatic differentiation, run on GPUs or Reactant, and integrate with `Turing.jl` and [`EpiAware`](https://epiaware.org).
-- A companion R package, [`composablerecurrences`](https://seabbs-bot.github.io/composablerecurrences/), provides the same compiled operators and C inference taster for R workflows.
+- A companion R package, [`composablerecurrences`](https://seabbs.github.io/composablerecurrences/), provides the same compiled operators and inference engine for R workflows.
 
 ## Installation
 
@@ -32,9 +32,9 @@ pip install composablerecurrences
 Install the development version from GitHub:
 
 ```bash
-uv add git+https://github.com/seabbs-bot/composablerecurrences-py.git
+uv add git+https://github.com/seabbs/composablerecurrences-py.git
 # or
-pip install git+https://github.com/seabbs-bot/composablerecurrences-py.git
+pip install git+https://github.com/seabbs/composablerecurrences-py.git
 ```
 
 ## Getting started
@@ -134,6 +134,9 @@ obs_full = np.where(
     exp_full > 0.0, rng.negative_binomial(15.0, nb_p), 0
 ).astype(np.float64)
 obs_tri = cr.table_contributions(obs_full, stop=40)
+lag_idx = np.arange(delay.size)[:, None]
+day_idx = np.arange(40)[None, :]
+obs_tri[:, day_idx + lag_idx >= 40] = np.nan
 ```
 
 </details>
@@ -193,7 +196,7 @@ fig.tight_layout()
 
 The package includes a lightweight C-level sequential Monte Carlo taster (`smc()`, `smc2()`, and `update()`) built directly on its recurrence and reporting-triangle operators.
 Dedicated stand-alone SMC2 tooling belongs in a separate inference package, while this taster demonstrates fast online filtering and adaptive hyperparameter estimation inside `composablerecurrences`.
-It uses Negative Binomial observations by default (`dispersion=0.0` selects Poisson) and updates both latent $R_t$ and right-truncated case nowcasts as new reporting horizons arrive.
+It uses Negative Binomial observations (`dispersion > 0`), supports delay chains, AR($p$), day-of-week effects, and case right-truncation, and updates both latent $R_t$ and nowcasts as new reporting horizons arrive.
 
 ![Real-time Negative Binomial SMC2 nowcasts and Rt estimates across reporting horizons](assets/realtime-smc2.gif)
 
@@ -208,4 +211,4 @@ It uses Negative Binomial observations by default (`dispersion=0.0` selects Pois
 
 ## Contributing
 
-Contributions and issue reports are welcome via [GitHub Issues](https://github.com/seabbs-bot/composablerecurrences-py/issues) following the [epinowcast contributing guide](https://github.com/epinowcast/.github/blob/main/CONTRIBUTING.md) and [code of conduct](https://github.com/epinowcast/.github/blob/main/CODE_OF_CONDUCT.md).
+Contributions and issue reports are welcome via [GitHub Issues](https://github.com/seabbs/composablerecurrences-py/issues) following the [epinowcast contributing guide](https://github.com/epinowcast/.github/blob/main/CONTRIBUTING.md) and [code of conduct](https://github.com/epinowcast/.github/blob/main/CODE_OF_CONDUCT.md).

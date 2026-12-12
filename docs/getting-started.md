@@ -5,11 +5,11 @@ Because the C loader caches prebuilt shared libraries automatically, calling the
 
 In this guide we introduce the core concepts behind renewal and delay models.
 We simulate a right-truncated two-stratum outbreak, fit both a naive partial-count filter and a triangle-aware `smc2` model, and compare both against the true trajectory before updating online with `update`.
-Notice that `smc`, `smc2`, and `update` form a lightweight C99 sequential Monte Carlo taster, while dedicated stand-alone SMC2 tooling belongs in a separate inference package.
+Notice that `smc`, `smc2`, and `update` form a compiled trimmed-Julia sequential Monte Carlo taster, while dedicated stand-alone SMC2 tooling belongs in a separate inference package.
 
 !!! tip "Full flexibility in Julia and companion R package"
     For custom Julia modifiers and couplings, automatic differentiation, GPU or Reactant execution, and `Turing.jl` or [`EpiAware`](https://epiaware.org) integration, see [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
-    A companion R package, [`composablerecurrences`](https://seabbs-bot.github.io/composablerecurrences/), provides the same compiled operators and C inference taster in R.
+    A companion R package, [`composablerecurrences`](https://seabbs.github.io/composablerecurrences/), provides the same compiled operators and inference engine in R.
 
 ## Key concepts in real-time outbreak modelling
 
@@ -111,7 +111,7 @@ fit_naive = cr.smc(
 
 ### Fit a model accounting for right truncation
 
-Passing `tri_day28` with `obs_type="triangle"` lets `smc2` evaluate a Negative Binomial likelihood strictly on reported entries by default (`dispersion = 0.0` selects Poisson).
+Passing `tri_day28` with `obs_type="triangle"` lets `smc2` evaluate a Negative Binomial likelihood (`dispersion > 0`) strictly on reported entries.
 It simultaneously estimates $\theta = (\sigma_{\text{global}}, \sigma_{\text{local}}, \phi, \text{dispersion})$, adapts inner particle counts up to `max_particles` when acceptance falls below `min_accept_rate`, and draws completed nowcasts.
 
 ```python
@@ -166,7 +166,22 @@ for s in range(2):
 When sequential daily totals arrive, `fit.update` extends the terminal particle state without replaying earlier days.
 
 ```python
-fit_updated = fit_naive.update(partial_cases[:, -2:])
+fit_part = cr.smc(
+    partial_cases[:, :26],
+    gi=gi,
+    delay=delay,
+    obs_type="cases",
+    n_particles=120,
+    sigma_global=0.04,
+    sigma_local=0.08,
+    phi=0.96,
+    mixing=mix,
+    r0=[1.45, 1.25],
+    history=seed_hist,
+    nowcast_draws=0,
+    seed=2026,
+)
+fit_updated = fit_part.update(partial_cases[:, 26:])
 ```
 
 ## Learning more
@@ -175,4 +190,4 @@ fit_updated = fit_naive.update(partial_cases[:, -2:])
 - Inspect delay matrices and truncation operators in [Reporting triangles](reporting-triangles.md).
 - Explore animated daily updates in [Real-time SMC2](realtime-smc.md) and pure-Python speedups in [Benchmarks](benchmarks.md).
 - For full model customisation, automatic differentiation, and GPU or Reactant execution, explore [`ComposableRecurrences.jl`](https://composablerecurrences.epiaware.org).
-- For the companion R interface, see [`composablerecurrences` for R](https://seabbs-bot.github.io/composablerecurrences/).
+- For the companion R interface, see [`composablerecurrences` for R](https://seabbs.github.io/composablerecurrences/).

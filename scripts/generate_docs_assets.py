@@ -115,6 +115,9 @@ def make_three_towns() -> None:
         exp_full > 0.0, rng.negative_binomial(15.0, nb_p), 0
     ).astype(np.float64)
     obs_tri = cr.table_contributions(obs_full, stop=40)
+    lag_idx = np.arange(delay.size)[:, None]
+    day_idx = np.arange(40)[None, :]
+    obs_tri[:, day_idx + lag_idx >= 40] = np.nan
 
     fit = cr.smc(
         obs_tri,
@@ -358,7 +361,7 @@ def make_modifiers() -> None:
                 flows=[
                     cr.Flow(from_pool=2, to_pool=1, demand=0.04, form="share")
                 ],
-                init_pools=np.array([[3950.0, 2460.0], [50.0, 40.0]]),
+                init_pools=np.array([[3950.0, 50.0], [2460.0, 40.0]]),
             )
         ],
     )["values"]
@@ -787,7 +790,7 @@ def make_benchmarks() -> None:
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(9.0, 3.9), dpi=160)
 
     conv_labels = [
-        "composablerecurrences\n(C99)",
+        "composablerecurrences\n(trimmed Julia)",
         "numpy.convolve",
         "scipy.signal\nconvolve",
         "Pure Python\nloop",

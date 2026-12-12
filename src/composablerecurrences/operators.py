@@ -1,10 +1,15 @@
+"""Recurrence, convolution, delay-composition, and growth-rate operators."""
+
 from __future__ import annotations
 
 import ctypes
+from collections.abc import Sequence
 from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+
+import composablerecurrences._smc as _smc
 
 from ._loader import check_status, get_lib
 from .modifiers import (
@@ -48,6 +53,33 @@ def _infer_strata_history(
     raise ValueError(f"history must be 1D or 2D, got shape {arr.shape}")
 
 
+def _prepare_out(
+    out: NDArray[np.float64] | None,
+    expected_shape: tuple[int, ...],
+    buf_shape: tuple[int, ...],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    if out is None:
+        buf = np.empty(buf_shape, dtype=np.float64, order="F")
+        ret = buf if expected_shape == buf_shape else buf[0]
+        return buf, ret
+    if not isinstance(out, np.ndarray):
+        raise TypeError("out must be a numpy.ndarray")
+    if out.dtype != np.float64:
+        raise ValueError(f"out dtype must be float64, got {out.dtype}")
+    if not out.flags.f_contiguous:
+        raise ValueError("out must be Fortran-contiguous")
+    if not out.flags.writeable:
+        raise ValueError("out must be writable")
+    if out.shape != expected_shape:
+        raise ValueError(f"out shape {out.shape} != expected {expected_shape}")
+    buf = (
+        out
+        if expected_shape == buf_shape
+        else out.reshape(buf_shape, order="F")
+    )
+    return buf, out
+
+
 def mixing_matrix(
     n_strata: int,
     mixing: Literal["independent", "assortative", "uniform", "population"] = (
@@ -73,8 +105,12 @@ def mixing_matrix(
             np.fill_diagonal(off, 0.0)
         else:
             w = np.asarray(weights, dtype=np.float64)
-            if w.shape != (n_strata,) or np.any(w <= 0.0):
-                raise ValueError("weights must have positive length n_strata")
+            if (
+                w.shape != (n_strata,)
+                or np.any(~np.isfinite(w))
+                or np.any(w <= 0.0)
+            ):
+                raise ValueError("weights must have finite positive length S")
             off = np.tile(w, (n_strata, 1))
             np.fill_diagonal(off, 0.0)
             off = off / off.sum(axis=1, keepdims=True)
@@ -88,11 +124,79 @@ def mixing_matrix(
         if weights is None:
             raise ValueError("weights are required for mixing='population'")
         w = np.asarray(weights, dtype=np.float64)
-        if w.shape != (n_strata,) or np.any(w <= 0.0):
-            raise ValueError("weights must have positive length n_strata")
+        if (
+            w.shape != (n_strata,)
+            or np.any(~np.isfinite(w))
+            or np.any(w <= 0.0)
+        ):
+            raise ValueError("weights must have finite positive length S")
         w = w / w.sum()
         return np.asfortranarray(np.tile(w, (n_strata, 1)))
     raise ValueError(f"Unknown mixing mode: {mixing!r}")
+
+
+def compose_delays(
+    delays: Sequence[ArrayLike],
+    n_strata: int | None = None,
+    *,
+    out: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Compose a sequence of discrete delay PMFs into a single PMF."""
+    get_lib()
+    items = list(delays)
+    if not items:
+        raise ValueError("delays must contain at least one PMF")
+
+    raw_arrays = [as_f64(d) for d in items]
+    if n_strata is None:
+        s_inferred = 1
+        for arr in raw_arrays:
+            if arr.ndim == 2:
+                s_inferred = int(arr.shape[0])
+                break
+        S = s_inferred
+    else:
+        S = int(n_strata)
+    if S < 1:
+        raise ValueError("n_strata must be >= 1")
+
+    all_1d = (
+        n_strata is None
+        and all(arr.ndim == 1 for arr in raw_arrays)
+        and (out is None or out.ndim == 1)
+    )
+    mats: list[NDArray[np.float64]] = []
+    lens: list[int] = []
+    for arr in raw_arrays:
+        if arr.ndim == 1:
+            if arr.size < 1:
+                raise ValueError("Each delay PMF must be non-empty")
+            mat = np.asfortranarray(np.tile(arr.reshape(1, -1), (S, 1)))
+        elif arr.ndim == 2:
+            if arr.shape[0] != S or arr.shape[1] < 1:
+                raise ValueError(
+                    f"Delay shape {arr.shape} incompatible with S={S}"
+                )
+            mat = arr
+        else:
+            raise ValueError(f"Each delay must be 1D or 2D, got {arr.ndim}D")
+        mats.append(mat)
+        lens.append(int(mat.shape[1]))
+
+    tot_in = sum(lens)
+    out_len = tot_in - len(mats) + 1
+    delays_flat = np.empty(S * tot_in, dtype=np.float64)
+    offset = 0
+    for mat in mats:
+        n_el = mat.size
+        delays_flat[offset : offset + n_el] = mat.ravel(order="F")
+        offset += n_el
+    lens_arr = np.array(lens, dtype=np.int32)
+
+    exp_shape = (out_len,) if all_1d else (S, out_len)
+    buf, ret = _prepare_out(out, exp_shape, (S, out_len))
+    _smc.compose_delays(buf, delays_flat, lens_arr, len(mats), S)
+    return ret
 
 
 def recurrence_sizes(
@@ -127,10 +231,11 @@ def recurrence_simple(
     history: ArrayLike | None = None,
     coupling: CouplingLike = None,
     add: ArrayLike | None = None,
+    *,
+    out: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
     """Run a linear or densely coupled fixed-GI renewal recurrence."""
-    lib = get_lib()
-    keep: list[Any] = []
+    get_lib()
     gi_arr = as_f64(gi).ravel()
     rt_arr = as_f64(rt)
     is_1d = rt_arr.ndim == 1
@@ -142,14 +247,13 @@ def recurrence_simple(
         raise ValueError(f"rt must be 1D or 2D, got {rt_arr.shape}")
     S, T = rt_mat.shape
 
-    coup_ptr = ctypes.POINTER(ctypes.c_double)()
+    c_arr: NDArray[np.float64] | None = None
     if coupling is not None:
         c_arr = as_f64(coupling)
         if c_arr.shape != (S, S):
             raise ValueError(f"coupling shape {c_arr.shape} != ({S}, {S})")
-        coup_ptr = _dbl_ptr(c_arr, keep)
 
-    add_ptr = ctypes.POINTER(ctypes.c_double)()
+    add_mat: NDArray[np.float64] | None = None
     if add is not None:
         add_arr = as_f64(add)
         add_mat = (
@@ -157,26 +261,14 @@ def recurrence_simple(
         )
         if add_mat.shape != (S, T):
             raise ValueError(f"add shape {add_mat.shape} != ({S}, {T})")
-        add_ptr = _dbl_ptr(add_mat, keep)
 
     hist_mat, n_hist = _infer_strata_history(history, S)
-    out = np.empty((S, T), dtype=np.float64, order="F")
-    st = int(
-        lib.cr_recurrence_simple(
-            _dbl_ptr(out, keep),
-            _dbl_ptr(gi_arr, keep),
-            int(gi_arr.size),
-            coup_ptr,
-            _dbl_ptr(rt_mat, keep),
-            add_ptr,
-            _dbl_ptr(hist_mat, keep),
-            n_hist,
-            S,
-            T,
-        )
+    exp_shape = (T,) if is_1d else (S, T)
+    buf, ret = _prepare_out(out, exp_shape, (S, T))
+    _smc.recurrence_simple(
+        buf, gi_arr, c_arr, rt_mat, add_mat, hist_mat, n_hist, S, T
     )
-    check_status(st, "cr_recurrence_simple")
-    return out[0] if is_1d else out
+    return ret
 
 
 def recurrence_depletion(
@@ -188,13 +280,15 @@ def recurrence_depletion(
     add: ArrayLike | None = None,
     form: Literal["hazard", "floor", "truncate"] = "hazard",
     form_param: float = 1.0,
+    *,
+    out: NDArray[np.float64] | None = None,
+    final_pool_out: NDArray[np.float64] | None = None,
 ) -> dict[str, NDArray[np.float64]]:
     """Run a single-pool susceptible depletion recurrence.
 
     Returns ``{"values": ..., "final_pool": ...}``.
     """
-    lib = get_lib()
-    keep: list[Any] = []
+    get_lib()
     gi_arr = as_f64(gi).ravel()
     rt_arr = as_f64(rt)
     is_1d = rt_arr.ndim == 1
@@ -211,14 +305,13 @@ def recurrence_depletion(
     else:
         raise ValueError(f"population length {pop_arr.size} != 1 or S={S}")
 
-    coup_ptr = ctypes.POINTER(ctypes.c_double)()
+    c_arr: NDArray[np.float64] | None = None
     if coupling is not None:
         c_arr = as_f64(coupling)
         if c_arr.shape != (S, S):
             raise ValueError(f"coupling shape {c_arr.shape} != ({S}, {S})")
-        coup_ptr = _dbl_ptr(c_arr, keep)
 
-    add_ptr = ctypes.POINTER(ctypes.c_double)()
+    add_mat: NDArray[np.float64] | None = None
     if add is not None:
         add_arr = as_f64(add)
         add_mat = (
@@ -226,40 +319,33 @@ def recurrence_depletion(
         )
         if add_mat.shape != (S, T):
             raise ValueError(f"add shape {add_mat.shape} != ({S}, {T})")
-        add_ptr = _dbl_ptr(add_mat, keep)
 
     hist_mat, n_hist = _infer_strata_history(history, S)
-    out = np.empty((S, T), dtype=np.float64, order="F")
-    final_pool = np.empty(S, dtype=np.float64, order="F")
-    st = int(
-        lib.cr_recurrence_depletion(
-            _dbl_ptr(out, keep),
-            _dbl_ptr(final_pool, keep),
-            _dbl_ptr(gi_arr, keep),
-            int(gi_arr.size),
-            coup_ptr,
-            _dbl_ptr(pop_arr, keep),
-            pop_ps,
-            _form_code(form),
-            float(form_param),
-            _dbl_ptr(rt_mat, keep),
-            add_ptr,
-            _dbl_ptr(hist_mat, keep),
-            n_hist,
-            S,
-            T,
-        )
+    exp_shape = (T,) if is_1d else (S, T)
+    buf, ret = _prepare_out(out, exp_shape, (S, T))
+    fp_buf, fp_ret = _prepare_out(final_pool_out, (S,), (S,))
+    _smc.recurrence_depletion(
+        buf,
+        fp_buf,
+        gi_arr,
+        c_arr,
+        pop_arr,
+        pop_ps,
+        _form_code(form),
+        float(form_param),
+        rt_mat,
+        add_mat,
+        hist_mat,
+        n_hist,
+        S,
+        T,
     )
-    check_status(st, "cr_recurrence_depletion")
-    return {
-        "values": out[0] if is_1d else out,
-        "final_pool": final_pool,
-    }
+    return {"values": ret, "final_pool": fp_ret}
 
 
 def recurrence(
     kernel: Kernel | ArrayLike,
-    gain: ArrayLike | float = 1.0,
+    gain: ArrayLike | float | None = 1.0,
     *,
     add: ArrayLike | float | None = None,
     history: ArrayLike | None = None,
@@ -277,10 +363,12 @@ def recurrence(
     lib = get_lib()
     keep: list[Any] = []
     if n_strata is None:
-        if history is not None and np.ndim(history) == 2:
-            n_strata = int(np.asarray(history).shape[0])
-        elif np.ndim(gain) == 2:
+        if gain is not None and np.ndim(gain) == 2:
             n_strata = int(np.asarray(gain).shape[0])
+        elif add is not None and np.ndim(add) == 2:
+            n_strata = int(np.asarray(add).shape[0])
+        elif history is not None and np.ndim(history) == 2:
+            n_strata = int(np.asarray(history).shape[0])
         elif coupling is not None:
             n_strata = _coupling_n_strata(coupling)
         else:
@@ -288,9 +376,9 @@ def recurrence(
     S = int(n_strata)
 
     if n_times is None:
-        if np.ndim(gain) == 2:
+        if gain is not None and np.ndim(gain) == 2:
             T = int(np.asarray(gain).shape[1]) - int(start) + 1
-        elif np.ndim(gain) == 1 and S == 1:
+        elif gain is not None and np.ndim(gain) == 1 and S == 1:
             T = int(np.asarray(gain).shape[0]) - int(start) + 1
         elif add is not None and np.ndim(add) >= 1:
             T = int(np.asarray(add).shape[-1]) - int(start) + 1
@@ -364,7 +452,7 @@ def recurrence(
 
 def step_particles(
     kernel: Kernel | ArrayLike,
-    gain: ArrayLike | float = 1.0,
+    gain: ArrayLike | float | None = 1.0,
     *,
     add: ArrayLike | float | None = None,
     history: ArrayLike | None = None,
@@ -378,17 +466,20 @@ def step_particles(
     return_state: bool = False,
     return_pressure: bool = False,
     return_trace: bool = False,
+    out: NDArray[np.float64] | None = None,
 ) -> dict[str, NDArray[np.float64]]:
     """Advance ``P`` particle trajectories in C with shared operator setup."""
-    lib = get_lib()
+    get_lib()
     keep: list[Any] = []
     if n_strata is None:
-        if state is not None and np.ndim(state) == 2:
-            n_strata = 1 if coupling is None else _coupling_n_strata(coupling)
-        elif np.ndim(gain) >= 2:
-            n_strata = int(np.asarray(gain).shape[0])
+        if history is not None and np.ndim(history) >= 2:
+            n_strata = int(np.asarray(history).shape[0])
         elif coupling is not None:
             n_strata = _coupling_n_strata(coupling)
+        elif gain is not None and np.ndim(gain) >= 2:
+            n_strata = int(np.asarray(gain).shape[0])
+        elif add is not None and np.ndim(add) >= 2:
+            n_strata = int(np.asarray(add).shape[0])
         else:
             n_strata = 1
     S = int(n_strata)
@@ -397,8 +488,12 @@ def step_particles(
     if n_particles is None:
         if state is not None and np.ndim(state) == 2:
             n_particles = int(np.asarray(state).shape[1])
-        elif np.ndim(gain) >= 1:
+        elif history is not None and np.ndim(history) == 3:
+            n_particles = int(np.asarray(history).shape[2])
+        elif gain is not None and np.ndim(gain) >= 1:
             n_particles = int(np.asarray(gain).shape[-1])
+        elif add is not None and np.ndim(add) >= 1:
+            n_particles = int(np.asarray(add).shape[-1])
         else:
             raise ValueError(
                 "Specify n_particles when gain/state is not particle-indexed"
@@ -442,7 +537,7 @@ def step_particles(
             f"state shape {st_in.shape} != expected ({st_len}, {P})"
         )
 
-    out = np.empty((S, T, P), dtype=np.float64, order="F")
+    out_buf, out_ret = _prepare_out(out, (S, T, P), (S, T, P))
     st_out = (
         np.empty((st_len, P), dtype=np.float64, order="F")
         if return_state
@@ -459,30 +554,33 @@ def step_particles(
         else None
     )
 
-    st = int(
-        lib.cr_recurrence_step_particles(
-            _dbl_ptr(out, keep),
-            _dbl_ptr(st_out, keep),
-            _dbl_ptr(pr_out, keep),
-            _dbl_ptr(tr_out, keep),
-            ctypes.byref(ck),
-            ctypes.byref(cc),
-            n_mods,
-            cm,
-            ctypes.byref(c_gain),
-            ctypes.byref(c_add_val) if c_add_val is not None else None,
-            _dbl_ptr(hist_arr, keep),
-            n_hist,
-            hist_per_p,
-            _dbl_ptr(st_in, keep),
-            int(start),
-            S,
-            T,
-            P,
-        )
+    m_addr = (
+        int(ctypes.cast(cm, ctypes.c_void_p).value or 0) if n_mods > 0 else 0
     )
-    check_status(st, "cr_recurrence_step_particles")
-    res: dict[str, NDArray[np.float64]] = {"values": out}
+    add_addr = ctypes.addressof(c_add_val) if c_add_val is not None else 0
+    _smc.step_particles(
+        ctypes.addressof(ck),
+        ctypes.addressof(cc),
+        m_addr,
+        n_mods,
+        ctypes.addressof(c_gain),
+        add_addr,
+        out_buf,
+        st_out,
+        pr_out,
+        tr_out,
+        hist_arr,
+        n_hist,
+        hist_per_p,
+        st_in,
+        int(start),
+        S,
+        T,
+        P,
+        st_len,
+        tr_rows,
+    )
+    res: dict[str, NDArray[np.float64]] = {"values": out_ret}
     if st_out is not None:
         res["state"] = st_out
     if pr_out is not None:
@@ -495,15 +593,16 @@ def step_particles(
 def convolve(
     x: ArrayLike,
     kernel: Kernel | ArrayLike,
-    gain: ArrayLike | float = 1.0,
+    gain: ArrayLike | float | None = 1.0,
     history: ArrayLike | None = None,
     start: int = 1,
     n_times: int | None = None,
     transpose: bool = False,
+    *,
+    out: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
-    """Discrete delay convolution (lag 0 first) or forward-reading transpose."""
+    """Compute discrete delay convolution (lag 0 first) or its transpose."""
     lib = get_lib()
-    keep: list[Any] = []
     x_arr = as_f64(x)
     is_1d = x_arr.ndim == 1
     x_mat = as_f64(x_arr.reshape(1, -1)) if is_1d else x_arr
@@ -517,14 +616,53 @@ def convolve(
             f"exceeds input length {n_in}"
         )
 
+    hist_mat, n_hist = _infer_strata_history(history, S)
+    exp_shape = (T,) if is_1d else (S, T)
+    buf, ret = _prepare_out(out, exp_shape, (S, T))
+
+    is_fixed = (
+        not kernel.time_varying
+        if isinstance(kernel, Kernel)
+        else np.ndim(kernel) == 1
+    )
+    if is_fixed and gain is not None and np.ndim(gain) == 0:
+        if isinstance(kernel, Kernel):
+            k_arr = as_f64(kernel.weights)
+            ps = 1 if kernel.per_stratum else 0
+            if ps and (k_arr.ndim != 2 or k_arr.shape[0] != S):
+                raise ValueError(
+                    f"Per-stratum fixed kernel must be ({S}, L), "
+                    f"got {k_arr.shape}"
+                )
+            if not ps and k_arr.ndim != 1:
+                raise ValueError(
+                    f"Fixed kernel must be 1D, got shape {k_arr.shape}"
+                )
+        else:
+            k_arr = as_f64(kernel)
+            ps = 0
+        g_val = float(np.asarray(gain).item())
+        _smc.convolve_fixed(
+            buf,
+            x_mat,
+            k_arr,
+            ps,
+            g_val,
+            hist_mat,
+            n_hist,
+            int(start),
+            S,
+            T,
+            1 if transpose else 0,
+        )
+        return ret
+
+    keep: list[Any] = []
     ck = pack_kernel(kernel, S, keep)
     c_gain = pack_param(gain, S, int(start) + T - 1, keep=keep)
-    hist_mat, n_hist = _infer_strata_history(history, S)
-
-    out = np.empty((S, T), dtype=np.float64, order="F")
     st = int(
         lib.cr_convolve(
-            _dbl_ptr(out, keep),
+            _dbl_ptr(buf, keep),
             _dbl_ptr(x_mat, keep),
             ctypes.byref(ck),
             ctypes.byref(c_gain),
@@ -537,43 +675,102 @@ def convolve(
         )
     )
     check_status(st, "cr_convolve")
-    return out[0] if is_1d else out
+    return ret
 
 
 def contributions(
     x: ArrayLike,
     kernel: Kernel | ArrayLike,
-    gain: ArrayLike | float = 1.0,
+    gain: ArrayLike | float | None = 1.0,
     history: ArrayLike | None = None,
     start: int = 1,
     stop: int | None = None,
     indexing: IndexingKind = "primary",
+    *,
+    out: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
-    """Lag-by-lag expected reporting triangle or output-time contributions."""
+    """Compute lag-by-lag reporting triangles or output-time contributions."""
     lib = get_lib()
-    keep: list[Any] = []
     x_arr = as_f64(x)
     is_1d = x_arr.ndim == 1
     x_mat = as_f64(x_arr.reshape(1, -1)) if is_1d else x_arr
     if x_mat.ndim != 2:
         raise ValueError(f"x must be 1D or 2D, got shape {x_arr.shape}")
     S, n_in = x_mat.shape
+    start_i = int(start)
     stop_i = n_in if stop is None else int(stop)
-
-    ck = pack_kernel(kernel, S, keep)
-    c_gain = pack_param(gain, S, stop_i, keep=keep)
-    hist_mat, n_hist = _infer_strata_history(history, S)
+    if n_in < 1:
+        raise ValueError("x must be non-empty")
+    if start_i < 1:
+        raise ValueError(f"start must be >= 1, got {start_i}")
+    if stop_i < start_i:
+        raise ValueError(f"stop ({stop_i}) must be >= start ({start_i})")
+    if indexing not in ("primary", "secondary"):
+        raise ValueError(
+            f"indexing must be 'primary' or 'secondary', got {indexing!r}"
+        )
     is_pri = 1 if indexing == "primary" else 0
+    if is_pri and n_in < start_i:
+        raise ValueError(
+            f"x length ({n_in}) must be >= start ({start_i}) for primary "
+            "indexing"
+        )
+
+    hist_mat, n_hist = _infer_strata_history(history, S)
     ncols = (
-        (min(stop_i, n_in) - int(start) + 1)
-        if is_pri
-        else (stop_i - int(start) + 1)
+        (min(stop_i, n_in) - start_i + 1) if is_pri else (stop_i - start_i + 1)
     )
 
-    out = np.empty((S, ck.n_lags, ncols), dtype=np.float64, order="F")
+    is_fixed = (
+        not kernel.time_varying
+        if isinstance(kernel, Kernel)
+        else np.ndim(kernel) == 1
+    )
+    if is_fixed and gain is not None and np.ndim(gain) == 0:
+        if isinstance(kernel, Kernel):
+            k_arr = as_f64(kernel.weights)
+            ps = 1 if kernel.per_stratum else 0
+            if ps and (k_arr.ndim != 2 or k_arr.shape[0] != S):
+                raise ValueError(
+                    f"Per-stratum fixed kernel must be ({S}, L), "
+                    f"got {k_arr.shape}"
+                )
+            if not ps and k_arr.ndim != 1:
+                raise ValueError(
+                    f"Fixed kernel must be 1D, got shape {k_arr.shape}"
+                )
+            n_lags = int(k_arr.shape[1] if ps else k_arr.shape[0])
+        else:
+            k_arr = as_f64(kernel)
+            ps = 0
+            n_lags = int(k_arr.shape[0])
+        exp_shape = (n_lags, ncols) if is_1d else (S, n_lags, ncols)
+        buf, ret = _prepare_out(out, exp_shape, (S, n_lags, ncols))
+        g_val = float(np.asarray(gain).item())
+        _smc.contributions_fixed(
+            buf,
+            x_mat,
+            n_in,
+            k_arr,
+            ps,
+            g_val,
+            hist_mat,
+            n_hist,
+            int(start),
+            stop_i,
+            S,
+            is_pri,
+        )
+        return ret
+
+    keep: list[Any] = []
+    ck = pack_kernel(kernel, S, keep)
+    c_gain = pack_param(gain, S, stop_i, keep=keep)
+    exp_shape = (ck.n_lags, ncols) if is_1d else (S, ck.n_lags, ncols)
+    buf, ret = _prepare_out(out, exp_shape, (S, ck.n_lags, ncols))
     st = int(
         lib.cr_contributions(
-            _dbl_ptr(out, keep),
+            _dbl_ptr(buf, keep),
             _dbl_ptr(x_mat, keep),
             n_in,
             ctypes.byref(ck),
@@ -587,7 +784,7 @@ def contributions(
         )
     )
     check_status(st, "cr_contributions")
-    return out[0] if is_1d else out
+    return ret
 
 
 def table_contributions(
@@ -595,7 +792,7 @@ def table_contributions(
     start: int = 1,
     stop: int | None = None,
 ) -> NDArray[np.float64]:
-    """Right-truncate a reporting triangle at assessment time ``stop``."""
+    """Truncate a reporting triangle at assessment time ``stop``."""
     lib = get_lib()
     keep: list[Any] = []
     t_arr = as_f64(table)
@@ -608,8 +805,19 @@ def table_contributions(
     if t_3d.ndim != 3:
         raise ValueError(f"table must be 2D or 3D, got shape {t_arr.shape}")
     S, n_lags, n_in = t_3d.shape
+    start_i = int(start)
     stop_i = n_in if stop is None else int(stop)
-    ncols = min(stop_i, n_in) - int(start) + 1
+    if n_lags < 1 or n_in < 1:
+        raise ValueError("table must have positive lag and time dimensions")
+    if start_i < 1:
+        raise ValueError(f"start must be >= 1, got {start_i}")
+    if stop_i < start_i:
+        raise ValueError(f"stop ({stop_i}) must be >= start ({start_i})")
+    if n_in < start_i:
+        raise ValueError(
+            f"table time dimension ({n_in}) must be >= start ({start_i})"
+        )
+    ncols = min(stop_i, n_in) - start_i + 1
 
     out = np.empty((S, n_lags, ncols), dtype=np.float64, order="F")
     st = int(

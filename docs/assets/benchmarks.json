@@ -2,35 +2,35 @@
   "microbenchmarks": [
     {
       "T": 120,
-      "cr_convolve_ms": 0.005583002348430455,
-      "numpy_convolve_ms": 0.0005830006557516754,
-      "scipy_convolve_ms": 0.0040000013541430235,
-      "python_convolve_ms": 0.06824999945820309,
-      "cr_recurrence_ms": 0.005540998245123774,
-      "python_recurrence_ms": 0.06212500011315569
+      "cr_convolve_ms": 0.0017499987734481692,
+      "numpy_convolve_ms": 0.0005839974619448185,
+      "scipy_convolve_ms": 0.004250003257766366,
+      "python_convolve_ms": 0.07287500193342566,
+      "cr_recurrence_ms": 0.001667001924943179,
+      "python_recurrence_ms": 0.07041700155241415
     },
     {
       "T": 1000,
-      "cr_convolve_ms": 0.008125000022118911,
-      "numpy_convolve_ms": 0.0010830008250195533,
-      "scipy_convolve_ms": 0.004625002475222573,
-      "python_convolve_ms": 0.607750000199303,
-      "cr_recurrence_ms": 0.009667000995250419,
-      "python_recurrence_ms": 0.6038749997969717
+      "cr_convolve_ms": 0.00470800296170637,
+      "numpy_convolve_ms": 0.0012909949873574078,
+      "scipy_convolve_ms": 0.00541700137546286,
+      "python_convolve_ms": 0.6407920009223744,
+      "cr_recurrence_ms": 0.005540998245123774,
+      "python_recurrence_ms": 0.59299999702489
     },
     {
       "T": 10000,
-      "cr_convolve_ms": 0.026040997909149155,
-      "numpy_convolve_ms": 0.006166999810375273,
-      "scipy_convolve_ms": 0.011457999789854512,
-      "python_convolve_ms": 6.82237499859184,
-      "cr_recurrence_ms": 0.03879200085066259,
-      "python_recurrence_ms": 6.5387920003558975
+      "cr_convolve_ms": 0.020833998860325664,
+      "numpy_convolve_ms": 0.006082998879719526,
+      "scipy_convolve_ms": 0.011666998034343123,
+      "python_convolve_ms": 6.7202080026618205,
+      "cr_recurrence_ms": 0.031416995625477284,
+      "python_recurrence_ms": 6.626583002798725
     }
   ],
   "inference_ms": {
-    "smc_256_particles_28d": 3.445040998485638,
-    "online_update_1d": 0.16287499965983443,
-    "smc2_24x120_nowcast_28d": 680.9883750029257
+    "smc_256_particles_28d": 3.7889169980189763,
+    "online_update_1d": 0.19158299983246252,
+    "smc2_24x120_nowcast_28d": 338.901666997117
   }
 }

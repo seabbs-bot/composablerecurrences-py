@@ -58,7 +58,7 @@ def test_composable_modifiers_and_multipool_flow() -> None:
         n_pools=2,
         into_pool=0,
         flows=[cr.Flow(from_pool=1, to_pool=2, demand=0.05, form="share")],
-        init_pools=np.array([[990.0, 790.0], [0.0, 0.0]]),
+        init_pools=np.array([[990.0, 0.0], [790.0, 0.0]]),
     )
     redist = cr.ModRedistribute(
         matrix=np.array([[0.9, 0.1], [0.2, 0.8]]),
@@ -169,3 +169,273 @@ def test_window_sums_and_growth_solver() -> None:
     assert float(g["rate"]) > 0.0
     assert g["history"].shape == (2, 5)
     np.testing.assert_allclose(g["profile"].sum(), 1.0, rtol=1e-12)
+
+
+def test_compose_delays_1d_chain_and_multistrata() -> None:
+    d1 = np.array([0.2, 0.5, 0.3])
+    d2 = np.array([0.1, 0.6, 0.3])
+    d3 = np.array([0.5, 0.5])
+
+    comp2 = cr.compose_delays([d1, d2])
+    assert comp2.shape == (d1.size + d2.size - 1,)
+    np.testing.assert_allclose(comp2, np.convolve(d1, d2), rtol=1e-12)
+    assert comp2.sum() == pytest.approx(1.0)
+
+    comp3 = cr.compose_delays([d1, d2, d3])
+    np.testing.assert_allclose(
+        comp3, np.convolve(np.convolve(d1, d2), d3), rtol=1e-12
+    )
+
+    d1_2s = np.array([[0.2, 0.8], [0.6, 0.4]], order="F")
+    d2_2s = np.array([0.25, 0.75])
+    comp_2s = cr.compose_delays([d1_2s, d2_2s], n_strata=2)
+    assert comp_2s.shape == (2, 3)
+    np.testing.assert_allclose(
+        comp_2s[0], np.convolve(d1_2s[0], d2_2s), rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        comp_2s[1], np.convolve(d1_2s[1], d2_2s), rtol=1e-12
+    )
+
+
+def test_preallocated_out_buffers_across_operators() -> None:
+    gi = np.array([0.3, 0.5, 0.2])
+    hist = np.array([10.0, 12.0, 15.0])
+    rt = np.full(8, 1.2)
+
+    out_rec = np.empty(8, dtype=np.float64, order="F")
+    res_rec = cr.recurrence_simple(gi, rt, history=hist, out=out_rec)
+    assert res_rec is out_rec
+
+    out_dep = np.empty(8, dtype=np.float64, order="F")
+    out_fp = np.empty(1, dtype=np.float64, order="F")
+    res_dep = cr.recurrence_depletion(
+        gi,
+        rt,
+        population=500.0,
+        history=hist,
+        out=out_dep,
+        final_pool_out=out_fp,
+    )
+    assert res_dep["values"] is out_dep
+    assert res_dep["final_pool"] is out_fp
+
+    delay = np.array([0.2, 0.5, 0.3])
+    out_conv = np.empty(8, dtype=np.float64, order="F")
+    res_conv = cr.convolve(out_rec, delay, out=out_conv)
+    assert res_conv is out_conv
+    np.testing.assert_allclose(
+        res_conv, np.convolve(out_rec, delay)[:8], rtol=1e-12
+    )
+
+    out_contrib = np.empty((3, 8), dtype=np.float64, order="F")
+    res_contrib = cr.contributions(
+        out_rec, delay, stop=8, indexing="primary", out=out_contrib
+    )
+    assert res_contrib is out_contrib
+
+    gains = np.full((1, 2, 4), 1.2, order="F")
+    out_sp = np.empty((1, 2, 4), dtype=np.float64, order="F")
+    res_sp = cr.step_particles(
+        gi,
+        gain=gains,
+        history=hist,
+        n_times=2,
+        n_particles=4,
+        n_strata=1,
+        out=out_sp,
+    )
+    assert res_sp["values"] is out_sp
+
+    out_cd = np.empty((2, 3), dtype=np.float64, order="F")
+    res_cd = cr.compose_delays([[0.5, 0.5], [0.4, 0.6]], n_strata=2, out=out_cd)
+    assert res_cd is out_cd
+
+    bad_c_order = np.empty((2, 8), dtype=np.float64, order="C")
+    with pytest.raises(ValueError, match="Fortran"):
+        cr.convolve(np.ones((2, 8), order="F"), delay, out=bad_c_order)
+    with pytest.raises(ValueError, match="shape"):
+        cr.convolve(
+            out_rec, delay, out=np.empty(4, dtype=np.float64, order="F")
+        )
+
+
+def test_mod_redistribute_kernel_and_matrix_modes() -> None:
+    gi = np.array([1.0])
+    hist = np.array([[10.0], [20.0]], order="F")
+    kern = np.array([[0.0, 0.4], [0.2, 0.0]], order="F")
+    res_k = cr.recurrence(
+        gi,
+        gain=np.ones((2, 1), order="F"),
+        history=hist,
+        modifiers=[cr.ModRedistribute(matrix=kern, intensity=0.5)],
+    )
+    # j=0 stays 1 - 0.5*0.2 = 0.9, sends 0.5*0.2 = 0.1 to 1
+    # j=1 stays 1 - 0.5*0.4 = 0.8, sends 0.5*0.4 = 0.2 to 0
+    expected = np.array([[0.9 * 10.0 + 0.2 * 20.0], [0.1 * 10.0 + 0.8 * 20.0]])
+    np.testing.assert_allclose(res_k["values"], expected, rtol=1e-12)
+
+    res_def = cr.recurrence(
+        gi,
+        gain=np.ones((2, 1), order="F"),
+        history=hist,
+        modifiers=[cr.ModRedistribute(matrix=kern, is_kernel=True)],
+    )
+    expected_def = np.array(
+        [[0.8 * 10.0 + 0.4 * 20.0], [0.2 * 10.0 + 0.6 * 20.0]]
+    )
+    np.testing.assert_allclose(res_def["values"], expected_def, rtol=1e-12)
+
+    mat = np.array([[0.85, 0.25], [0.15, 0.75]], order="F")
+    res_m = cr.recurrence(
+        gi,
+        gain=np.ones((2, 1), order="F"),
+        history=hist,
+        modifiers=[cr.ModRedistribute(matrix=mat)],
+    )
+    np.testing.assert_allclose(
+        res_m["values"], (mat @ hist[:, 0]).reshape(2, 1), rtol=1e-12
+    )
+
+    with pytest.raises(ValueError, match="is_kernel=False"):
+        cr.ModRedistribute(matrix=kern, intensity=0.5, is_kernel=False)
+
+
+def test_mod_depletion_none_and_sparse_tv_operators() -> None:
+    gi = np.array([0.5, 0.5])
+    hist = np.array([[10.0, 10.0], [20.0, 20.0]], order="F")
+    depl_none = cr.ModDepletion(
+        population=[100.0, 100.0],
+        form="none",
+        n_pools=2,
+        flows=[cr.Flow(from_pool=1, to_pool=2, demand=0.1, form="share")],
+        init_pools=np.array([[100.0, 0.0], [100.0, 0.0]]),
+    )
+    res_none = cr.recurrence(
+        gi,
+        gain=1.0,
+        add=np.zeros((2, 3), order="F"),
+        history=hist,
+        modifiers=[depl_none],
+        return_trace=True,
+    )
+    np.testing.assert_allclose(
+        res_none["values"], np.array([[10.0, 10.0, 10.0], [20.0, 20.0, 20.0]])
+    )
+    assert res_none["trace"].shape[1] == 3
+
+    class SimpleCsc:
+        format = "csc"
+        shape = (2, 2)
+        indptr = np.array([0, 2, 4], dtype=np.int32)
+        indices = np.array([0, 1, 0, 1], dtype=np.int32)
+        data = np.array([0.9, 0.1, 0.2, 0.8], dtype=np.float64)
+
+    dense_c = np.array([[0.9, 0.2], [0.1, 0.8]], order="F")
+    res_csc = cr.recurrence(
+        gi, gain=np.full((2, 4), 1.2), history=hist, coupling=SimpleCsc()
+    )
+    res_dense = cr.recurrence(
+        gi, gain=np.full((2, 4), 1.2), history=hist, coupling=dense_c
+    )
+    np.testing.assert_allclose(
+        res_csc["values"], res_dense["values"], rtol=1e-12
+    )
+
+    tv_coup = np.stack([dense_c, dense_c, dense_c], axis=2)
+    tv_kern = cr.Kernel(
+        np.array([[0.5, 0.6, 0.7], [0.5, 0.4, 0.3]], order="F"),
+        time_varying=True,
+        indexing="secondary",
+    )
+    res_tv = cr.recurrence(
+        tv_kern, gain=np.full((2, 3), 1.1), history=hist, coupling=tv_coup
+    )
+    assert res_tv["values"].shape == (2, 3)
+
+    # step_particles infers S=2 from 2D gain even when state is provided
+    st_len, _ = cr.recurrence_sizes(gi, n_strata=2)
+    st0 = np.ones((st_len, 3), dtype=np.float64, order="F") * 5.0
+    sp = cr.step_particles(
+        gi,
+        gain=np.full((2, 3), 1.1, order="F"),
+        state=st0,
+        n_times=2,
+        return_state=True,
+    )
+    assert sp["values"].shape == (2, 2, 3)
+    assert sp["state"].shape == (st_len, 3)
+
+
+def test_gain_none_and_validation_error_paths() -> None:
+    x = np.array([10.0, 20.0, 30.0, 40.0])
+    delay = np.array([0.3, 0.5, 0.2])
+    np.testing.assert_allclose(
+        cr.convolve(x, delay, gain=None), cr.convolve(x, delay, gain=1.0)
+    )
+    np.testing.assert_allclose(
+        cr.contributions(x, delay, gain=None),
+        cr.contributions(x, delay, gain=1.0),
+    )
+
+    with pytest.raises(ValueError, match="start"):
+        cr.contributions(x, delay, start=0)
+    with pytest.raises(ValueError, match="stop"):
+        cr.contributions(x, delay, start=3, stop=2)
+    with pytest.raises(ValueError, match="start"):
+        cr.contributions(x, delay, start=5, stop=5)
+
+    tri = np.ones((3, 4), dtype=np.float64, order="F")
+    with pytest.raises(ValueError, match="start"):
+        cr.table_contributions(tri, start=0)
+    with pytest.raises(ValueError, match="stop"):
+        cr.table_contributions(tri, start=3, stop=2)
+    with pytest.raises(ValueError, match="start"):
+        cr.table_contributions(tri, start=5, stop=5)
+
+    with pytest.raises(ValueError, match="finite positive"):
+        cr.mixing_matrix(2, "assortative", epsilon=0.1, weights=[1.0, np.nan])
+    with pytest.raises(ValueError, match="finite positive"):
+        cr.mixing_matrix(2, "population", weights=[1.0, np.inf])
+
+    ro_out = np.empty(4, dtype=np.float64, order="F")
+    ro_out.setflags(write=False)
+    with pytest.raises(ValueError, match="writable"):
+        cr.convolve(x, delay, out=ro_out)
+    with pytest.raises(ValueError, match="float64"):
+        cr.convolve(
+            x,
+            delay,
+            out=np.empty(4, dtype=np.float32, order="F"),  # type: ignore[arg-type]
+        )
+
+    from composablerecurrences import _smc
+
+    with pytest.raises(TypeError, match="Fortran-contiguous"):
+        _smc.convolve_fixed(
+            np.array(0.0),
+            np.ones((1, 4), order="F"),
+            delay,
+            0,
+            1.0,
+            None,
+            0,
+            1,
+            1,
+            4,
+            0,
+        )
+    with pytest.raises(ValueError, match="Buffer too small"):
+        _smc.convolve_fixed(
+            np.ones((1, 2), order="F"),
+            np.ones((1, 4), order="F"),
+            delay,
+            0,
+            1.0,
+            None,
+            0,
+            1,
+            1,
+            4,
+            0,
+        )
